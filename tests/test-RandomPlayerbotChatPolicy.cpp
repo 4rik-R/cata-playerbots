@@ -65,7 +65,7 @@ TEST_CASE("Every chat line can be filled with the values the server provides", "
     Values values { { "zone_name", "Z" }, { "my_role", "R" }, { "my_race", "V" }, { "my_class", "K" }, { "my_level", "1" },
         { "instance_name", "I" }, { "quest_link", "Q" }, { "category", "C" }, { "item_formatted_link", "L" },
         { "cost_gold", "G" }, { "item_link", "L" }, { "victim_name", "N" }, { "s", "S" }, { "other_name", "O" },
-        { "activity", "A" } };
+        { "activity", "A" }, { "faction", "F" }, { "rep_level", "E" }, { "rnd", "3" }, { "quest_links", "Q" } };
     for (uint8_t i = 0; i < uint8_t(RandomPlayerbotChatTexts::Lines::Count); ++i)
     {
         auto set = RandomPlayerbotChatTexts::Get(RandomPlayerbotChatTexts::Lines(i));
@@ -92,84 +92,5 @@ TEST_CASE("Reply chances and delays", "[playerbots][random][chat]")
         CHECK(ms <= ReplyMaxMs);
         CHECK(ReplyDelayMs(seed, 2, 30, true) == ms + ReplyCombatExtraMs);
     }
-    CHECK(FollowUpChance(0) > 0);
-    CHECK(FollowUpChance(MaxBotExchanges) == 0);
-    CHECK(HumanActive(100000, 50000, true));
-    CHECK_FALSE(HumanActive(400000, 50000, true));
-    CHECK_FALSE(HumanActive(100000, 50000, false));
-}
-
-TEST_CASE("The AI budget is a one-minute window", "[playerbots][random][chat]")
-{
-    RateWindow window;
-    CHECK(window.Allow(1000, 2));
-    CHECK(window.Allow(2000, 2));
-    CHECK_FALSE(window.Allow(3000, 2));
-    CHECK(window.Allow(61001, 2));
-}
-
-TEST_CASE("Model answers become one clean chat line", "[playerbots][random][chat]")
-{
-    CHECK(CleanReply("Lorros: moin, bin in Dämmerwald", "Lorros") == "moin, bin in Dämmerwald");
-    CHECK(CleanReply("\"klar, lad ein\"", "Lorros") == "klar, lad ein");
-    CHECK(CleanReply("*grinst* jo passt \xF0\x9F\x98\x82", "Lorros") == "jo passt");
-    CHECK(CleanReply("<think>hmm</think>\n\nhey du\nzweite Zeile", "Lorros") == "hey du");
-    CHECK(CleanReply("Als KI kann ich das nicht", "Lorros").empty());
-    CHECK(CleanReply("ich bin nur ein Bot", "Lorros").empty());
-    CHECK(CleanReply("   ", "Lorros").empty());
-    std::string longLine(150, 'a');
-    longLine += ". " + std::string(150, 'b');
-    std::string cut = CleanReply(longLine, "x");
-    CHECK(cut.size() <= MaxLineBytes);
-    CHECK(cut.back() == '.');
     CHECK(CutUtf8("ääää", 3) == "ä");
-    CHECK(CleanReply("a|cffff0000rot", "x") == "acffff0000rot");
-}
-
-TEST_CASE("JSON for the Ollama chat API", "[playerbots][random][chat]")
-{
-    CHECK(JsonEscape("a\"b\\c\nd") == "a\\\"b\\\\c\\nd");
-    std::string body = "{\"model\":\"gemma3:4b\",\"message\":{\"role\":\"assistant\",\"content\":\"moin \\u00e4\\\"x\\\" \\ud83d\\ude00\"},\"done\":true}";
-    auto content = OllamaContent(body);
-    REQUIRE(content);
-    CHECK(*content == "moin \xC3\xA4\"x\" \xF0\x9F\x98\x80");
-    CHECK_FALSE(OllamaContent("{\"error\":\"model not found\"}"));
-    CHECK(*JsonField("{\"error\":\"model not found\"}", "error") == "model not found");
-    std::string request = ChatRequestJson("gemma3:4b", "sys", { { false, "hi" }, { true, "moin" } }, 60, 0.8f, "30m");
-    CHECK(request.find("\"model\":\"gemma3:4b\"") != std::string::npos);
-    CHECK(request.find("\"stream\":false") != std::string::npos);
-    CHECK(request.find("{\"role\":\"assistant\",\"content\":\"moin\"}") != std::string::npos);
-    CHECK(request.find("\"temperature\":0.80") != std::string::npos);
-}
-
-TEST_CASE("HTTP answers, plain and chunked", "[playerbots][random][chat]")
-{
-    auto plain = ParseHttp("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"a\":1}");
-    REQUIRE(plain);
-    CHECK(plain->Status == 200);
-    CHECK(plain->Body == "{\"a\":1}");
-    auto chunked = ParseHttp("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n{\"a\"\r\n3\r\n:1}\r\n0\r\n\r\n");
-    REQUIRE(chunked);
-    CHECK(chunked->Body == "{\"a\":1}");
-    CHECK_FALSE(ParseHttp("garbage"));
-    CHECK(ParseHttp("HTTP/1.0 404 Not Found\r\n\r\n")->Status == 404);
-}
-
-TEST_CASE("The system prompt carries the bot's facts", "[playerbots][random][chat]")
-{
-    Facts facts;
-    facts.Name = "Lorros";
-    facts.Class = "Krieger";
-    facts.Race = "Mensch";
-    facts.Role = "Tank";
-    facts.Zone = "Dämmerwald";
-    facts.Activity = "erledigst gerade Quests";
-    facts.Partner = "Arik";
-    facts.Level = 32;
-    facts.Whisper = true;
-    std::string prompt = SystemPrompt(facts, 5);
-    CHECK(prompt.find("Lorros") != std::string::npos);
-    CHECK(prompt.find("Stufe 32") != std::string::npos);
-    CHECK(prompt.find("flüstert dir Arik") != std::string::npos);
-    CHECK(std::string(Persona(5)) == Persona(5));
 }

@@ -251,7 +251,7 @@ void PlayerbotCorpseLoot::ProcessWorld(WorldSession& session, Mailbox& mailbox, 
                     WorldPacket store(CMSG_AUTOSTORE_LOOT_ITEM, 1);
                     store << uint8(item.LootListID);
                     session.HandleAutostoreLootItemOpcode(store);
-                    if (proto && proto->GetQuality() >= ITEM_QUALITY_RARE && bot->HasItemCount(item.Loot.ItemID, 1, true))
+                    if (proto && proto->GetQuality() >= ITEM_QUALITY_UNCOMMON && bot->HasItemCount(item.Loot.ItemID, 1, true))
                         RandomPlayerbotChat::Loot(*bot, item.Loot.ItemID);
                 }
             }

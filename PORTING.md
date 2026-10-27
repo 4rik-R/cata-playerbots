@@ -7,8 +7,10 @@ table `ai_playerbot_texts` (data/sql/playerbots/base). The German column
 `text_loc3` of the groups suggest_instance, suggest_quest, suggest_trade,
 suggest_something, suggest_sell, hello, goodbye, broadcast_looting_item_rare/epic/
 legendary, broadcast_quest_turned_in, broadcast_killed_rare/rareelite/worldboss,
-broadcast_levelup_generic/10x/max_level, low mana, low health, critical health,
-aoe and reply was copied into `src/Bot/Random/RandomPlayerbotChatTexts.h`,
+broadcast_levelup_generic/10x/max_level, broadcast_quest_accepted,
+broadcast_quest_update_complete, broadcast_looting_item_uncommon,
+broadcast_killed_normal/elite, suggest_faction, response_quest, hello_follow,
+low mana, low health, critical health, aoe and reply was copied into `src/Bot/Random/RandomPlayerbotChatTexts.h`,
 keeping only lines whose placeholders this port fills and leaving out the toxic,
 taunt, PvP and spam lines. The occasions (suggestions in General/Trade, loot,
 level, quest and rare-kill broadcasts, combat calls) follow the donor's
@@ -16,10 +18,10 @@ broadcast and suggestion design; the code is new. German keyword intents, the
 own reply lines and the activity facts are written for this port, since the
 donor recognises English keywords only.
 
-The local AI client (`RandomPlayerbotChatAi`) is written from scratch against
-Ollama's `/api/chat`. mod-ollama-chat (AGPL) was read for its design only:
-background requests, a per-minute budget, bot-to-bot talk only while a human
-writes and a short conversation memory. No code was taken from it.
+Bots answering each other (another bot in the channel offers to help with a
+linked quest, joins a dungeon search or asks about a sale; the first bot says
+thanks) follows the donor's response texts; the topic tagging is new. An
+earlier local-AI client was removed on 2026-10-27 at the owner's request.
 
 ## Selected-NPC maintenance follow-up — 2026-10-11
 

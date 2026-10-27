@@ -1,12 +1,11 @@
 /*
  * Random-bot chat. Occasions and German lines follow mod-playerbots'
- * broadcast and suggestion texts (ai_playerbot_texts); keyword replies and the
- * AI hand-off are written for this port. Hooks only queue facts; everything
+ * broadcast, suggestion and response texts (ai_playerbot_texts); keyword
+ * replies are written for this port. Hooks only queue facts; everything
  * that touches other players runs on the world thread in Update().
  * Released under GNU GPL v2 or any later version.
  */
 #include "RandomPlayerbotChat.h"
-#include "RandomPlayerbotChatAi.h"
 #include "RandomPlayerbotChatPolicy.h"
 #include "RandomPlayerbotChatTexts.h"
 #include "RandomPlayerbotMgr.h"
@@ -25,6 +24,7 @@
 #include "ObjectMgr.h"
 #include "Player.h"
 #include "QuestDef.h"
+#include "ReputationMgr.h"
 #include "Random.h"
 #include "ScriptMgr.h"
 #include "Timer.h"
@@ -34,6 +34,7 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <deque>
 #include <mutex>
 #include <unordered_map>
@@ -104,6 +105,9 @@ struct ChatEvent
 
 enum class Where : uint8 { Whisper, Party, Say, Channel, Emote, EmoteStop };
 
+// What a line was about, so another bot can pick it up.
+enum class Topic : uint8 { None, QuestHelp, Instance, Sell, Question, Answer, Congrats };
+
 struct Line
 {
     uint32 SendAt = 0;
@@ -115,8 +119,9 @@ struct Line
     Channel const* Chan = nullptr;
     std::string Text;
     std::string Key;
-    uint64 AiId = 0;
-    uint32 AiDeadline = 0;
+    Topic About = Topic::None;
+    uint32 QuestId = 0;
+    ObjectGuid Partner; // whom a follow-up answers
     uint32 Depth = 0;
     uint32 EmoteId = 0;
     bool Reply = false;
@@ -148,9 +153,8 @@ std::unordered_map<ObjectGuid, ObjectGuid> GroupOf;
 std::unordered_map<ObjectGuid, uint32> GroupGreeted, GroupAoe, HumanWrote;
 std::unordered_map<uint64, uint32> ChatterAt;
 uint32 NextChatterScan = 0, NextCombatScan = 0, NextPrune = 0;
-uint64 NextAiId = 0;
 uint32 EventCounter = 0;
-std::atomic<uint32> LineCount { 0 }, ReplyCount { 0 }, EmoteCount { 0 }, AiUsed { 0 };
+std::atomic<uint32> LineCount { 0 }, ReplyCount { 0 }, EmoteCount { 0 }, BotTalk { 0 };
 
 void Queue(ChatEvent event)
 {
@@ -312,22 +316,6 @@ Lines ActivityLines(Doing doing)
     }
 }
 
-char const* ActivityForAi(Doing doing)
-{
-    switch (doing)
-    {
-        case Doing::Questing: return "erledigst gerade Quests";
-        case Doing::Fighting: return "kämpfst gerade gegen Gegner";
-        case Doing::Dungeon: return "bist gerade in einem Dungeon";
-        case Doing::Capital: return "bist zum Reparieren und Verkaufen in der Hauptstadt";
-        case Doing::Flying: return "fliegst gerade mit einem Flugtier";
-        case Doing::Sailing: return "fährst gerade mit dem Schiff oder Zeppelin";
-        case Doing::Dead: return "bist gestorben und läufst als Geist zurück";
-        case Doing::Resting: return "isst und trinkst gerade";
-        default: return "jagst Gegner für Erfahrung";
-    }
-}
-
 std::string RandomLine(Lines lines)
 {
     auto set = RandomPlayerbotChatTexts::Get(lines);
@@ -386,15 +374,63 @@ std::string QuestLink(Quest const& quest, uint32 level)
         QuestTitle(quest) + "]|h|r";
 }
 
-std::string AnyQuestLink(Player const& bot)
+Quest const* AnyQuest(Player const& bot)
 {
     std::vector<Quest const*> quests;
     for (uint16 slot = 0; slot < MAX_QUEST_LOG_SIZE; ++slot)
         if (uint32 id = bot.GetQuestSlotQuestId(slot))
             if (Quest const* quest = sObjectMgr->GetQuestTemplate(id))
-                quests.push_back(quest);
-    Quest const* quest = Pick(quests);
-    return quest ? QuestLink(*quest, bot.getLevel()) : std::string();
+                quests.push_back(const_cast<Quest*>(quest));
+    return Pick(quests);
+}
+
+bool HasQuestInLog(Player const& bot, uint32 questId)
+{
+    for (uint16 slot = 0; slot < MAX_QUEST_LOG_SIZE; ++slot)
+        if (bot.GetQuestSlotQuestId(slot) == questId)
+            return true;
+    return false;
+}
+
+// The first quest link in a chat line, or 0.
+uint32 LinkedQuest(std::string const& text)
+{
+    std::size_t at = text.find("|Hquest:");
+    return at == std::string::npos ? 0 : uint32(std::strtoul(text.c_str() + at + 8, nullptr, 10));
+}
+
+char const* RankName(ReputationRank rank)
+{
+    switch (rank)
+    {
+        case REP_HATED: return "Hasserfüllt";
+        case REP_HOSTILE: return "Feindselig";
+        case REP_UNFRIENDLY: return "Unfreundlich";
+        case REP_NEUTRAL: return "Neutral";
+        case REP_FRIENDLY: return "Freundlich";
+        case REP_HONORED: return "Wohlwollend";
+        case REP_REVERED: return "Respektvoll";
+        default: return "Ehrfürchtig";
+    }
+}
+
+// A faction the bot has met, with the next reputation rank it works towards.
+bool FactionValues(Player const& bot, Values& values)
+{
+    std::vector<FactionEntry const*> known;
+    for (auto const& [listId, state] : bot.GetReputationMgr().GetStateList())
+        if ((state.Flags & FACTION_FLAG_VISIBLE) && !(state.Flags & FACTION_FLAG_INVISIBLE_FORCED))
+            if (FactionEntry const* faction = sFactionStore.LookupEntry(state.ID))
+                if (faction->Name && *faction->Name && bot.GetReputationMgr().GetRank(faction) >= REP_NEUTRAL)
+                    known.push_back(faction);
+    if (known.empty())
+        return false;
+    FactionEntry const* faction = known[urand(0, uint32(known.size() - 1))];
+    ReputationRank rank = bot.GetReputationMgr().GetRank(faction);
+    values["faction"] = faction->Name;
+    values["rep_level"] = RankName(rank >= REP_EXALTED ? REP_EXALTED : ReputationRank(rank + 1));
+    values["rnd"] = std::to_string(urand(1, 12));
+    return true;
 }
 
 std::string DungeonFor(Player const& bot)
@@ -549,7 +585,8 @@ bool MaySpeak(Player const& bot, uint32 now)
     return it == LastSpoke.end() || now - it->second >= OwnLineGapMs;
 }
 
-void SayToParty(Player& bot, std::string const& text, uint32 now, uint32 delayMin, uint32 delayMax)
+void SayToParty(Player& bot, std::string const& text, uint32 now, uint32 delayMin, uint32 delayMax,
+    Topic about = Topic::None, ObjectGuid partner = ObjectGuid::Empty, uint32 depth = 0)
 {
     Group* group = bot.GetGroup();
     if (!group || text.empty())
@@ -562,13 +599,16 @@ void SayToParty(Player& bot, std::string const& text, uint32 now, uint32 delayMi
     line.Text = text;
     line.Created = now;
     line.SendAt = now + urand(delayMin, delayMax);
+    line.About = about;
+    line.Partner = partner;
+    line.Depth = depth;
     LastSpoke[bot.GetGUID()] = now;
     Schedule(std::move(line));
 }
 
-void SayInChannel(Player& bot, uint32 channelId, std::string const& text, uint32 now)
+void SayInChannel(Player& bot, Channel* channel, std::string const& text, uint32 now, uint32 delayMin, uint32 delayMax,
+    Topic about = Topic::None, uint32 questId = 0, ObjectGuid partner = ObjectGuid::Empty, uint32 depth = 0)
 {
-    Channel* channel = JoinedChannel(bot, channelId);
     if (!channel || text.empty())
         return;
     Line line;
@@ -578,9 +618,19 @@ void SayInChannel(Player& bot, uint32 channelId, std::string const& text, uint32
     line.Key = KeyChannel(channel);
     line.Text = text;
     line.Created = now;
-    line.SendAt = now + urand(500, 4000);
+    line.SendAt = now + urand(delayMin, delayMax);
+    line.About = about;
+    line.QuestId = questId;
+    line.Partner = partner;
+    line.Depth = depth;
     LastSpoke[bot.GetGUID()] = now;
     Schedule(std::move(line));
+}
+
+void SayInChannel(Player& bot, uint32 channelId, std::string const& text, uint32 now, Topic about = Topic::None,
+    uint32 questId = 0)
+{
+    SayInChannel(bot, JoinedChannel(bot, channelId), text, now, 500, 4000, about, questId);
 }
 
 bool HumanInZone(Player const& bot)
@@ -594,27 +644,6 @@ bool HumanInZone(Player const& bot)
 }
 
 // ---- Answers ----
-
-std::vector<ChatTurn> TurnsFor(ObjectGuid bot, std::string const& key)
-{
-    std::vector<ChatTurn> turns;
-    auto it = History.find(key);
-    if (it == History.end())
-        return turns;
-    for (Said const& said : it->second.Lines)
-    {
-        bool own = said.Who == bot;
-        ChatTurn turn { own, own ? said.Text : said.Name + ": " + said.Text };
-        // The chat API wants alternating roles; merge neighbours from the same side.
-        if (!turns.empty() && turns.back().FromBot == turn.FromBot)
-            turns.back().Text += "\n" + turn.Text;
-        else
-            turns.push_back(std::move(turn));
-    }
-    if (!turns.empty() && turns.back().FromBot)
-        turns.pop_back();
-    return turns;
-}
 
 Lines LinesFor(Intent intent)
 {
@@ -661,25 +690,9 @@ std::string CannedReply(Player& bot, Player* partner, std::string const& partner
     return text;
 }
 
-Facts FactsFor(Player& bot, std::string const& partner, Where where, bool partnerInGroup)
-{
-    Facts facts;
-    facts.Name = bot.GetName();
-    facts.Class = ClassName(bot.getClass());
-    facts.Race = RaceName(bot.getRace());
-    facts.Role = RoleName(bot);
-    facts.Zone = ZoneName(bot);
-    facts.Activity = ActivityForAi(Activity(bot));
-    facts.Partner = partner;
-    facts.Level = bot.getLevel();
-    facts.Whisper = where == Where::Whisper;
-    facts.InGroupWithPartner = partnerInGroup;
-    return facts;
-}
-
-// Queues an answer: the own line right away, swapped for the AI's line if it comes in time.
+// Queues an answer after a typing delay.
 void QueueAnswer(Player& bot, Where where, ObjectGuid target, Channel const* channel, std::string const& key,
-    std::string canned, std::string const& partner, bool partnerInGroup, uint32 depth, uint32 now)
+    std::string canned, uint32 depth, uint32 now)
 {
     Line line;
     line.Bot = bot.GetGUID();
@@ -694,41 +707,73 @@ void QueueAnswer(Player& bot, Where where, ObjectGuid target, Channel const* cha
         line.GroupGuid = group->GetGUID();
     line.Text = std::move(canned);
     line.SendAt = now + ReplyDelayMs(bot.GetGUID().GetCounter(), ++EventCounter, line.Text.size(), bot.IsInCombat());
-    if (RandomPlayerbotChatAi::Enabled())
-    {
-        RandomPlayerbotChatAi::Request request;
-        request.Id = ++NextAiId;
-        request.BotName = bot.GetName();
-        request.System = SystemPrompt(FactsFor(bot, partner, where, partnerInGroup), bot.GetGUID().GetCounter());
-        request.Turns = TurnsFor(bot.GetGUID(), key);
-        if (!request.Turns.empty() && RandomPlayerbotChatAi::Submit(std::move(request), now))
-        {
-            line.AiId = NextAiId;
-            line.AiDeadline = now + RandomPlayerbotChatAi::TimeoutMs() + 500;
-        }
-    }
-    if (line.Text.empty() && !line.AiId)
+    if (line.Text.empty())
         return;
     LastSpoke[bot.GetGUID()] = now;
     Schedule(std::move(line));
 }
 
+// Another bot picks up a bot's line: one answer, and sometimes a short "thanks" back.
 void FollowUp(Player& speaker, Line const& said, uint32 now)
 {
-    // Bots answer each other only with the AI, only while a human writes, and only a few times.
-    Group* group = speaker.GetGroup();
-    if (!group || !RandomPlayerbotChatAi::Enabled() || !Chance(FollowUpChance(said.Depth)))
+    if (said.About == Topic::None || said.Depth >= MaxBotExchanges)
         return;
-    auto wrote = HumanWrote.find(group->GetGUID());
-    if (wrote == HumanWrote.end() || !HumanActive(now, wrote->second, true))
+    // The answer to an answer: the first speaker acknowledges it.
+    if (said.About == Topic::Answer || said.About == Topic::Congrats)
+    {
+        Player* first = ObjectAccessor::FindConnectedPlayer(said.Partner);
+        if (!first || !first->IsInWorld() || !IsRandomBot(*first) || !first->IsAlive() || !Chance(35))
+            return;
+        Lines lines = said.About == Topic::Congrats ? Lines::ThanksBack : Lines::Ack;
+        std::string text = Compose(lines, BasicValues(*first, speaker.GetName()));
+        if (said.To == Where::Party)
+            SayToParty(*first, text, now, 2000, 5000, Topic::None, ObjectGuid::Empty, said.Depth + 1);
+        else if (said.To == Where::Channel)
+            SayInChannel(*first, JoinedChannel(*first, said.Chan), text, now, 3000, 9000, Topic::None, 0,
+                ObjectGuid::Empty, said.Depth + 1);
+        if (!text.empty())
+            BotTalk.fetch_add(1, std::memory_order_relaxed);
         return;
-    std::vector<Player*> others;
-    for (Player* bot : BotsIn(*group))
-        if (bot != &speaker && bot->IsAlive())
-            others.push_back(bot);
-    if (Player* other = Pick(others))
-        QueueAnswer(*other, Where::Party, ObjectGuid::Empty, nullptr, said.Key, std::string(), speaker.GetName(), true,
-            said.Depth + 1, now);
+    }
+    if (said.To != Where::Channel)
+        return;
+    // Bots in the same channel who could answer.
+    std::vector<Player*> listeners;
+    for (auto const& [account, session] : sWorld->GetAllSessions())
+    {
+        Player* bot = session ? session->GetPlayer() : nullptr;
+        if (!bot || bot == &speaker || !bot->IsInWorld() || !IsRandomBot(*bot) || !bot->IsAlive() ||
+            bot->IsInCombat() || !MaySpeak(*bot, now) || !JoinedChannel(*bot, said.Chan))
+            continue;
+        if (said.About == Topic::QuestHelp && !HasQuestInLog(*bot, said.QuestId))
+            continue;
+        if (said.About == Topic::Instance &&
+            std::abs(int32(bot->getLevel()) - int32(speaker.getLevel())) > 4)
+            continue;
+        listeners.push_back(bot);
+    }
+    Player* other = Pick(listeners);
+    uint32 chance = said.About == Topic::QuestHelp ? 60 : said.About == Topic::Instance ? 35 :
+        said.About == Topic::Sell ? 20 : 25;
+    if (!other || !Chance(chance))
+        return;
+    Values values = BasicValues(*other, speaker.GetName());
+    Lines lines = Lines::RespondQuestion;
+    if (said.About == Topic::QuestHelp)
+    {
+        Quest const* quest = sObjectMgr->GetQuestTemplate(said.QuestId);
+        if (!quest)
+            return;
+        values["quest_links"] = QuestLink(*quest, other->getLevel());
+        lines = Lines::RespondQuest;
+    }
+    else if (said.About == Topic::Instance)
+        lines = Lines::RespondInstance;
+    else if (said.About == Topic::Sell)
+        lines = Lines::RespondSell;
+    SayInChannel(*other, JoinedChannel(*other, said.Chan), Compose(lines, values), now, 5000, 20000, Topic::Answer, 0,
+        speaker.GetGUID(), said.Depth + 1);
+    BotTalk.fetch_add(1, std::memory_order_relaxed);
 }
 
 void Send(Line& line, Player& bot, uint32 now)
@@ -781,8 +826,7 @@ void Send(Line& line, Player& bot, uint32 now)
     (line.Reply ? ReplyCount : LineCount).fetch_add(1, std::memory_order_relaxed);
     if (!line.Key.empty())
         Remember(line.Key, bot.GetGUID(), bot.GetName(), text, now);
-    if (line.To == Where::Party && line.Reply)
-        FollowUp(bot, line, now);
+    FollowUp(bot, line, now);
 }
 
 // ---- Occasions ----
@@ -797,12 +841,15 @@ bool Settled(ObjectGuid bot, uint32 now)
 
 void Congratulate(Group& group, Player& winner, Lines lines, uint32 percent, uint32 now)
 {
+    if (lines == Lines::Count)
+        return;
     std::vector<Player*> others;
     for (Player* bot : BotsIn(group))
         if (bot != &winner && bot->IsAlive() && MaySpeak(*bot, now))
             others.push_back(bot);
     if (Player* other = Pick(others); other && Chance(percent))
-        SayToParty(*other, Compose(lines, BasicValues(*other, winner.GetName())), now, 2500, 6000);
+        SayToParty(*other, Compose(lines, BasicValues(*other, winner.GetName())), now, 2500, 6000,
+            IsRandomBot(winner) ? Topic::Congrats : Topic::None, winner.GetGUID());
 }
 
 // A bot's own news: in a group with a human it tells the group, alone it sometimes tells the zone.
@@ -841,9 +888,8 @@ void HandleChat(ChatEvent const& event, BotMap const& bots, uint32 now)
             Player& bot = *it->second;
             std::string key = KeyWhisper(human->GetGUID(), bot.GetGUID());
             Remember(key, human->GetGUID(), name, event.Text, now);
-            bool together = bot.GetGroup() && bot.GetGroup() == human->GetGroup();
             QueueAnswer(bot, Where::Whisper, human->GetGUID(), nullptr, key, CannedReply(bot, human, name, understanding),
-                name, together, 0, now);
+                0, now);
             return;
         }
         case Kind::Party:
@@ -876,7 +922,7 @@ void HandleChat(ChatEvent const& event, BotMap const& bots, uint32 now)
                     }
             for (Player* bot : named)
                 QueueAnswer(*bot, Where::Party, ObjectGuid::Empty, nullptr, key, CannedReply(*bot, human, name, understanding),
-                    name, true, 0, now);
+                    0, now);
             return;
         }
         case Kind::Say:
@@ -903,9 +949,8 @@ void HandleChat(ChatEvent const& event, BotMap const& bots, uint32 now)
                 return;
             std::string key = KeySay(bot->GetGUID());
             Remember(key, human->GetGUID(), name, event.Text, now);
-            bool together = bot->GetGroup() && bot->GetGroup() == human->GetGroup();
             QueueAnswer(*bot, Where::Say, ObjectGuid::Empty, nullptr, key, CannedReply(*bot, human, name, understanding),
-                name, together, 0, now);
+                0, now);
             return;
         }
         case Kind::Channel:
@@ -920,11 +965,28 @@ void HandleChat(ChatEvent const& event, BotMap const& bots, uint32 now)
                     if (Mentions(event.Text, bot->GetName()))
                         named.push_back(bot);
                 }
+            // A quest link: a bot with that quest offers to do it together.
+            if (uint32 questId = LinkedQuest(event.Text))
+            {
+                std::vector<Player*> having;
+                for (Player* listener : listeners)
+                    if (HasQuestInLog(*listener, questId))
+                        having.push_back(listener);
+                Quest const* quest = sObjectMgr->GetQuestTemplate(questId);
+                if (Player* bot = Pick(having); bot && quest && Chance(60))
+                {
+                    Values values = BasicValues(*bot, name);
+                    values["quest_links"] = QuestLink(*quest, bot->getLevel());
+                    QueueAnswer(*bot, Where::Channel, ObjectGuid::Empty, event.Chan, key,
+                        Compose(Lines::RespondQuest, values), 0, now);
+                    return;
+                }
+            }
             Player* bot = named.empty() ? Pick(listeners) : named.front();
             if (!bot || !Chance(ReplyChance(Source::Channel, !named.empty(), understanding.Kind, false)))
                 return;
             QueueAnswer(*bot, Where::Channel, ObjectGuid::Empty, event.Chan, key, CannedReply(*bot, human, name, understanding),
-                name, false, 0, now);
+                0, now);
             return;
         }
         default:
@@ -984,7 +1046,7 @@ void HandleOccasion(ChatEvent const& event, BotMap const& bots, uint32 now)
             return;
         if (event.What == Kind::Level)
             Congratulate(*group, *player, Lines::Congrats, 70, now);
-        else if (event.What == Kind::Kill)
+        else if (event.What == Kind::Kill && event.Value != CREATURE_ELITE_NORMAL && event.Value != CREATURE_ELITE_ELITE)
             Congratulate(*group, *player, Lines::Congrats, 30, now);
         return;
     }
@@ -1009,23 +1071,42 @@ void HandleOccasion(ChatEvent const& event, BotMap const& bots, uint32 now)
             if (!quest)
                 return;
             values["quest_link"] = QuestLink(*quest, bot->getLevel());
-            Announce(*bot, Lines::QuestTurnedIn, values, 20, 3, now, Lines::Congrats);
+            if (event.Value2 == QUEST_STATUS_INCOMPLETE)
+                Announce(*bot, Lines::QuestAccepted, values, 10, 1, now, Lines::Count);
+            else if (event.Value2 == QUEST_STATUS_COMPLETE)
+                Announce(*bot, Lines::QuestComplete, values, 25, 0, now, Lines::Count);
+            else
+                Announce(*bot, Lines::QuestTurnedIn, values, 20, 3, now, Lines::Congrats);
             return;
         }
         case Kind::Kill:
             values["victim_name"] = event.Text;
-            Announce(*bot, event.Value == CREATURE_ELITE_WORLDBOSS ? Lines::KilledWorldBoss : Lines::KilledRare, values,
-                60, 30, now, Lines::Congrats);
+            switch (event.Value)
+            {
+                case CREATURE_ELITE_NORMAL:
+                    Announce(*bot, Lines::KilledNormal, values, 3, 0, now, Lines::Count);
+                    break;
+                case CREATURE_ELITE_ELITE:
+                    Announce(*bot, Lines::KilledElite, values, 20, 0, now, Lines::Congrats);
+                    break;
+                default:
+                    Announce(*bot, event.Value == CREATURE_ELITE_WORLDBOSS ? Lines::KilledWorldBoss : Lines::KilledRare,
+                        values, 60, 30, now, Lines::Congrats);
+                    break;
+            }
             return;
         case Kind::Loot:
         {
             ItemTemplate const* proto = sObjectMgr->GetItemTemplate(event.Value);
             if (!proto)
                 return;
-            bool epic = proto->GetQuality() >= ITEM_QUALITY_EPIC;
             values["item_link"] = ItemLink(*proto);
-            Announce(*bot, epic ? Lines::LootEpic : Lines::LootRare, values, epic ? 90 : 50, epic ? 40 : 10, now,
-                Lines::NiceLoot);
+            if (proto->GetQuality() >= ITEM_QUALITY_EPIC)
+                Announce(*bot, Lines::LootEpic, values, 90, 40, now, Lines::NiceLoot);
+            else if (proto->GetQuality() == ITEM_QUALITY_RARE)
+                Announce(*bot, Lines::LootRare, values, 50, 10, now, Lines::NiceLoot);
+            else
+                Announce(*bot, Lines::LootUncommon, values, 15, 2, now, Lines::Count);
             return;
         }
         default:
@@ -1049,35 +1130,46 @@ void JoinChannels(std::vector<Player*> const& bots, uint32 now)
     }
 }
 
-std::string ChatterLine(Player& bot, uint32 channelId)
+struct ChatterText
+{
+    std::string Text;
+    Topic About = Topic::None;
+    uint32 QuestId = 0;
+};
+
+// A line a bot posts in General or Trade, and what another bot could answer to it.
+ChatterText ChatterLine(Player& bot, uint32 channelId)
 {
     Values values = BasicValues(bot, std::string());
     uint32 roll = urand(0, 99);
     if (channelId == ChannelTrade)
     {
         if (roll < 50 && SellOffer(bot, values))
-            return Compose(Lines::SuggestSell, values);
+            return { Compose(Lines::SuggestSell, values), Topic::Sell };
         values["category"] = TradeCategory(bot.getLevel());
-        return Compose(Lines::SuggestTrade, values);
+        return { Compose(Lines::SuggestTrade, values) };
     }
-    if (roll < 30)
+    if (roll < 25)
     {
         values["instance_name"] = DungeonFor(bot);
         if (!values["instance_name"].empty())
-            return Compose(Lines::SuggestInstance, values);
+            return { Compose(Lines::SuggestInstance, values), Topic::Instance };
     }
-    if (roll < 50)
-    {
-        values["quest_link"] = AnyQuestLink(bot);
-        if (!values["quest_link"].empty())
-            return Compose(Lines::SuggestQuest, values);
-    }
-    if (roll < 60)
+    if (roll < 45)
+        if (Quest const* quest = AnyQuest(bot))
+        {
+            values["quest_link"] = QuestLink(*quest, bot.getLevel());
+            return { Compose(Lines::SuggestQuest, values), Topic::QuestHelp, quest->GetQuestId() };
+        }
+    if (roll < 60 && FactionValues(bot, values))
+        return { Compose(Lines::SuggestFaction, values) };
+    if (roll < 68)
     {
         values["category"] = TradeCategory(bot.getLevel());
-        return Compose(Lines::SuggestTrade, values);
+        return { Compose(Lines::SuggestTrade, values) };
     }
-    return Compose(Lines::SuggestSomething, values);
+    std::string text = Compose(Lines::SuggestSomething, values);
+    return { text, text.find('?') != std::string::npos ? Topic::Question : Topic::None };
 }
 
 void Chatter(std::vector<Player*> const& bots, uint32 now)
@@ -1115,7 +1207,10 @@ void Chatter(std::vector<Player*> const& bots, uint32 now)
                 !bot->IsInCombat() && !bot->GetMap()->Instanceable() && MaySpeak(*bot, now) && JoinedChannel(*bot, channelId))
                 speakers.push_back(bot);
         if (Player* bot = Pick(speakers))
-            SayInChannel(*bot, channelId, ChatterLine(*bot, channelId), now);
+        {
+            ChatterText chat = ChatterLine(*bot, channelId);
+            SayInChannel(*bot, channelId, chat.Text, now, chat.About, chat.QuestId);
+        }
     }
 }
 
@@ -1179,7 +1274,7 @@ void GreetGroups(std::vector<Player*> const& bots, uint32 now)
         uint32 chance = greeted ? 25 : 60;
         greeted += 1;
         if (greeted <= 2 && Chance(chance))
-            SayToParty(*bot, RandomLine(Lines::PartyHello), now, 2500, 8000);
+            SayToParty(*bot, RandomLine(Chance(25) ? Lines::HelloFollow : Lines::PartyHello), now, 2500, 8000);
     }
 }
 
@@ -1232,13 +1327,17 @@ public:
 
     void OnQuestStatusChange(Player* player, uint32 questId) override
     {
-        if (!IsEnabled.load(std::memory_order_relaxed) || !player || !IsRandomBot(*player) ||
-            player->GetQuestStatus(questId) != QUEST_STATUS_REWARDED)
+        if (!IsEnabled.load(std::memory_order_relaxed) || !player || !IsRandomBot(*player))
+            return;
+        // Called when a quest is taken (incomplete), its goals are done (complete) and it is handed in (rewarded).
+        QuestStatus status = player->GetQuestStatus(questId);
+        if (status != QUEST_STATUS_INCOMPLETE && status != QUEST_STATUS_COMPLETE && status != QUEST_STATUS_REWARDED)
             return;
         ChatEvent event;
         event.What = Kind::Quest;
         event.Actor = player->GetGUID();
         event.Value = questId;
+        event.Value2 = status;
         Queue(std::move(event));
     }
 
@@ -1247,8 +1346,12 @@ public:
         if (!IsEnabled.load(std::memory_order_relaxed) || !killer || !killed)
             return;
         CreatureTemplate const* info = killed->GetCreatureTemplate();
-        if (!info || (info->rank != CREATURE_ELITE_RARE && info->rank != CREATURE_ELITE_RAREELITE &&
-            info->rank != CREATURE_ELITE_WORLDBOSS))
+        if (!info)
+            return;
+        // Common kills are only talked about by bots in a group, and only now and then.
+        bool common = info->rank == CREATURE_ELITE_NORMAL || info->rank == CREATURE_ELITE_ELITE;
+        if (common && (!IsRandomBot(*killer) || !killer->GetGroup() || killed->IsCritter() ||
+            urand(0, 99) >= (info->rank == CREATURE_ELITE_ELITE ? 100u : 10u)))
             return;
         ChatEvent event;
         event.What = Kind::Kill;
@@ -1306,27 +1409,10 @@ void RandomPlayerbotChat::Update(std::vector<Player*> const& bots)
         }
     }
 
-    for (RandomPlayerbotChatAi::Answer& answer : RandomPlayerbotChatAi::Collect())
-        for (Line& line : Outgoing)
-            if (line.AiId == answer.Id)
-            {
-                line.AiId = 0;
-                if (answer.Ok)
-                {
-                    line.Text = std::move(answer.Text);
-                    AiUsed.fetch_add(1, std::memory_order_relaxed);
-                    // Typing time for the longer line, counted from when the human wrote.
-                    uint32 typed = line.Created + ReplyDelayMs(line.Bot.GetCounter(), ++EventCounter, line.Text.size(), false);
-                    line.SendAt = Reached(now, typed) ? now + urand(300, 1200) : typed;
-                }
-                break;
-            }
-
     std::vector<Line> due;
     for (auto it = Outgoing.begin(); it != Outgoing.end();)
     {
-        bool waitingForAi = it->AiId && !Reached(now, it->AiDeadline);
-        if (Reached(now, it->SendAt) && !waitingForAi)
+        if (Reached(now, it->SendAt))
         {
             due.push_back(std::move(*it));
             it = Outgoing.erase(it);
@@ -1355,8 +1441,7 @@ std::string RandomPlayerbotChat::Describe()
     if (!Enabled())
         return "chat off";
     return "chat lines " + std::to_string(LineCount.load()) + ", chat replies " + std::to_string(ReplyCount.load()) +
-        ", emotes " + std::to_string(EmoteCount.load()) + ", " + RandomPlayerbotChatAi::Describe() +
-        ", ai lines said " + std::to_string(AiUsed.load());
+        ", bot talk " + std::to_string(BotTalk.load()) + ", emotes " + std::to_string(EmoteCount.load());
 }
 
 void RandomPlayerbotChat::HumanWhisper(Player& human, Player& bot, std::string const& text)
@@ -1394,7 +1479,7 @@ void RandomPlayerbotChat::Loot(Player& bot, uint32_t itemId)
     if (!Enabled() || !IsRandomBot(bot))
         return;
     ItemTemplate const* proto = sObjectMgr->GetItemTemplate(itemId);
-    if (!proto || proto->GetQuality() < ITEM_QUALITY_RARE)
+    if (!proto || proto->GetQuality() < ITEM_QUALITY_UNCOMMON)
         return;
     ChatEvent event;
     event.What = Kind::Loot;

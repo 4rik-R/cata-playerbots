@@ -2,7 +2,7 @@
  * Random-bot chat: bots join General and Trade, post now and then where a
  * human can read it, comment on loot, levels, quests and rare kills, call for
  * heals in a group, answer whispers, party, say and channel lines in German,
- * and mirror emotes. With the local AI switched on, answers come from it.
+ * mirror emotes, and answer each other's questions with premade lines.
  * The chat lines and occasions follow mod-playerbots (see
  * RandomPlayerbotChatTexts.h). Released under GNU GPL v2 or any later version.
  */
