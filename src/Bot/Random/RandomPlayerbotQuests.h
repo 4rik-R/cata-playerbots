@@ -9,6 +9,7 @@
 
 #include "ObjectGuid.h"
 #include "Position.h"
+#include "RandomPlayerbotNearby.h"
 #include <atomic>
 #include <cstdint>
 #include <string>
@@ -161,8 +162,9 @@ void Dismount(Player& bot, BotState& state);
 // Map thread. Nearest creature in QuestTargetRange that counts for an open quest.
 Creature* SelectQuestTarget(Player& bot);
 // World thread. Sends the bot to a quest giver with quests for it: on a journey when a state
-// is given and the giver is on the same continent, else by teleport.
-bool RelocateToGiver(Player& bot, BotState* state = nullptr);
+// is given and the giver is on the same continent, else by teleport. With a zone, only givers in that
+// zone are taken, out of sight of its humans but near them, and only close bots journey there.
+bool RelocateToGiver(Player& bot, BotState* state = nullptr, RandomPlayerbotNearby::Target const* zone = nullptr);
 // Any thread that owns the bot. Sets out on a journey to a goal in the bot's region; false when only a teleport gets there.
 bool SetOut(Player& bot, BotState& state, uint32_t map, Position const& goal);
 // World thread. Teleports a bot whose journey failed to its goal.

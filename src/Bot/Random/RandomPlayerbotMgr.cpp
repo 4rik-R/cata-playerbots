@@ -12,6 +12,8 @@
 #include "RandomPlayerbotLfg.h"
 #include "RandomPlayerbotDungeon.h"
 #include "RandomPlayerbotLfgPolicy.h"
+#include "RandomPlayerbotNearby.h"
+#include "RandomPlayerbotNearbyPolicy.h"
 #include "RandomPlayerbotProgression.h"
 #include "RandomPlayerbotQuests.h"
 #include "NativeCharacterCreationReceipt.h"
@@ -54,6 +56,7 @@ namespace
     uint32 Timer = 0;
     uint32 LfgTimer = 0;
     uint32 ChatTimer = 0;
+    uint32 NearbyTimer = 0;
     constexpr uint32 ChatPaceMs = 500;
     bool Paused = false;
     bool ResetPending = false;
@@ -318,6 +321,19 @@ void RandomPlayerbotMgr::Update(uint32_t diff)
                     bots.push_back(bot);
         RandomPlayerbotChat::Update(bots);
     }
+    // A few bots are kept in every zone a human plays in.
+    NearbyTimer += diff;
+    if (NearbyTimer >= RandomPlayerbotNearbyPolicy::PaceMs && RandomPlayerbotNearby::Enabled() && !Paused &&
+        !ResetPending && RandomPlayerbotProgression::Ready() && !sWorld->IsStopped() && !sWorld->IsShuttingDown())
+    {
+        NearbyTimer = 0;
+        std::vector<Player*> bots;
+        for (RandomBotSlot const& slot : Slots)
+            if (slot.GuidLow)
+                if (Player* bot = ObjectAccessor::FindPlayerByLowGUID(slot.GuidLow); bot && bot->IsInWorld())
+                    bots.push_back(bot);
+        RandomPlayerbotNearby::Update(bots);
+    }
     Timer += diff;
     if (Timer < Settings.IntervalMs)
         return;
@@ -425,7 +441,8 @@ std::string RandomPlayerbotMgr::Describe()
             std::to_string(RandomPlayerbotProgression::GetSettings().MaxLevel) : std::string("off")) +
         ", " + RandomPlayerbotQuests::Describe() + "; " + RandomPlayerbotCapital::Describe() + "; " +
         RandomPlayerbotCrossings::Describe() + "; " + RandomPlayerbotLfg::Describe() + 
-        "; " + RandomPlayerbotDungeon::Describe() + "; " + RandomPlayerbotChat::Describe() + ".";
+        "; " + RandomPlayerbotDungeon::Describe() + "; " + RandomPlayerbotNearby::Describe() + "; " +
+        RandomPlayerbotChat::Describe() + ".";
 }
 
 bool RandomPlayerbotMgr::IsRandomAccount(uint32_t accountId)
