@@ -375,6 +375,16 @@ Playerbots.Random.Grind.Enabled = 0
 #                     and Goblins at 10 or higher; all three skip their phased
 #                     start areas, are bound in Stormwind or Orgrimmar and move
 #                     on from there. Requires Playerbots.Random.Enabled.
+#                     In the dungeon finder, free bots of the human's faction
+#                     queue for the roles a human's queue still lacks (tank,
+#                     healer, damage, by their spec), within 3 levels of the
+#                     human. If none is near, the highest lower bot with that
+#                     role is raised to the human's level first. Bots accept
+#                     the group, follow a human in the dungeon, and leave the
+#                     dungeon and the group 5 seconds after the last human left
+#                     it (2 minutes when the humans are only offline). The
+#                     status line counts queued bots, dungeon groups, bots in
+#                     dungeons, joins, raised bots, refused joins and departures.
 #        Default:     0 - (Disabled)
 #                     1 - (Enabled)
 #
@@ -383,3 +393,96 @@ Playerbots.Random.Grind.Enabled = 0
 Playerbots.Random.Level.Enabled = 0
 Playerbots.Random.Level.Min = 1
 Playerbots.Random.Level.Max = 85
+
+#    Playerbots.Random.Quest.Enabled
+#        Description: Random bots quest like players. They walk to quest givers
+#                     within 80 yards, take quests that suit their level (kill,
+#                     collect and use-object quests with spawned mobs and
+#                     objects), prefer the mobs those quests need, open quest
+#                     chests and plants, and walk or ride up to 1500 yards to
+#                     mob spawns, quest-map markers and turn-ins inside their
+#                     levelling zones. They turn quests in and pick the best
+#                     reward. A spot without progress for 5 minutes is left for
+#                     another one; quests without progress for 30 minutes are
+#                     abandoned, and grey quests make room in a full log.
+#                     Talk-to and delivery quests count when the recipient
+#                     stands in the giver's zone, so bots follow quest chains.
+#                     Bots with nothing left to do, or too high for their
+#                     zone, move to a quest hub of a fitting zone on the same
+#                     continent on a journey: they ride to a flight master and
+#                     fly when that saves riding, else ride all the way. A
+#                     journey stuck four times or longer than 20 minutes ends
+#                     by teleport. A goal on another continent or landmass is
+#                     reached on a voyage: bots wait at the dock for a ship or
+#                     zeppelin and ride it, or step through the portals of the
+#                     capitals, Shattrath and Dalaran or the Dark Portal, then
+#                     journey on. A voyage that stalls ends by teleport.
+#                     Every five levels, or when gear is worn or the bags are
+#                     full of junk, a bot hearths to Stormwind or Orgrimmar,
+#                     repairs and sells at a vendor, stops at its class
+#                     trainer, strolls past bankers, auctioneers and
+#                     innkeepers for a few minutes and sets out again on a
+#                     journey. At most a fifth of the bots visit at once.
+#                     The status line counts bots questing, travelling,
+#                     grinding and on journeys, journeys, flights, failed
+#                     journeys and teleports, bots in capitals, capital
+#                     visits and failed hearthstones, bots sailing, voyages,
+#                     ship rides, portals, failed voyages and the crossings
+#                     found at startup.
+#                     Requires Playerbots.Random.Grind.Enabled and
+#                     Playerbots.Random.Level.Enabled.
+#        Default:     0 - (Disabled)
+#                     1 - (Enabled)
+
+Playerbots.Random.Quest.Enabled = 0
+
+#    Playerbots.Random.NearHumans
+#        Description: Random bots kept in every levelling zone a human player
+#                     is in (0-40), so the humans never play in an empty
+#                     world. Every 10 s the manager counts the random bots in
+#                     each such zone and sends up to 2 more until the number
+#                     is reached: free bots (no group, dungeon, fight, flight
+#                     or capital visit) within 2 levels of the target level
+#                     go first, else a lower bot is lifted to it. The target
+#                     level is the highest human level in the zone, kept
+#                     inside the zone's range. Only bots of the humans'
+#                     faction are counted and sent. A bot already on the
+#                     same continent and within 1500 yards rides or flies
+#                     in; others appear by
+#                     teleport at a quest giver (else a mob spawn) of that
+#                     zone, 100-700 yards from the nearest human, out of
+#                     sight. Sent bots stay tied to the zone: they take new
+#                     quest givers only there and come back after a capital
+#                     visit. Five minutes after the last human left the zone,
+#                     or once a bot outgrows the zone, it is free again.
+#                     Requires Playerbots.Random.Grind.Enabled and
+#                     Playerbots.Random.Level.Enabled.
+#        Default:     0 - (Disabled)
+
+Playerbots.Random.NearHumans = 0
+
+#    Playerbots.Chat.Enabled
+#        Description: Random bots chat in German with premade lines. They join
+#                     General and Trade and post a suggestion, quest or dungeon
+#                     search, reputation remark or trade offer now and then in
+#                     zones where a player is (one line per channel and zone
+#                     every ChatterMin-ChatterMaxSeconds). Other bots in the
+#                     channel answer quest, dungeon, trade and question lines
+#                     and the first bot thanks them (at most 2 exchanges). They
+#                     comment on loot, levels, quests and kills, greet a new
+#                     group, call for heals or mana in a fight, answer whispers
+#                     always, party lines when named (else sometimes), /say
+#                     sometimes, quest links in a channel when they have the
+#                     quest and other channel lines rarely, after a typing delay
+#                     of 3-10 s, and answer emotes with emotes. Lines are from
+#                     mod-playerbots' German texts plus keyword replies that use
+#                     the bot's zone, level, class and activity.
+#                     Requires Playerbots.Random.Enabled.
+#        Default:     0 - (Disabled)
+#                     1 - (Enabled)
+#    Playerbots.Chat.ChatterMinSeconds / ChatterMaxSeconds  Default 120 and 240.
+
+Playerbots.Chat.Enabled = 0
+Playerbots.Chat.ChatterMinSeconds = 120
+Playerbots.Chat.ChatterMaxSeconds = 240
+
