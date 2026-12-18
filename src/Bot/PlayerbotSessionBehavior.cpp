@@ -49,6 +49,8 @@
 #include "Random/RandomPlayerbotGrindTarget.h"
 #include "Random/RandomPlayerbotLevels.h"
 #include "Random/RandomPlayerbotProgression.h"
+#include "Random/RandomPlayerbotNearby.h"
+#include "Random/RandomPlayerbotNearbyPolicy.h"
 #include "WorldPacket.h"
 #include "../Ai/Base/PlayerbotItemUsage.h"
 #include "WarriorAiObjectContext.h"
@@ -2009,13 +2011,51 @@ void PlayerbotSessionBehavior::UpdateRandomProgression()
         _soloHomeReset = true;
         return;
     }
+    // Sent to a zone where a human plays: brought to its level and placed near the humans, out of sight.
+    RandomPlayerbotNearby::Target nearby;
+    if (RandomPlayerbotNearby::TakeMove(bot->GetGUID(), nearby))
+    {
+        if (_questState.Journeying() || _questState.Visiting() || _questState.Voyaging() || bot->GetGroup() ||
+            !_soloActive.load())
+        {
+            RandomPlayerbotNearby::Decline(bot->GetGUID());
+            return;
+        }
+        if (!RandomPlayerbotNearbyPolicy::GoesAsIs(level, nearby.Level) && level < nearby.Level)
+        {
+            RandomPlayerbotProgression::Initialize(*bot, nearby.Level);
+            RandomPlayerbotNearby::NoteLift();
+            _progressLevel = bot->getLevel();
+            level = _progressLevel;
+        }
+        if (RandomPlayerbotProgression::Relocate(*bot, &_questState, &nearby))
+        {
+            _progressFarTeleport = bot->IsBeingTeleportedFar();
+            _soloHomeReset = true;
+        }
+        else
+            RandomPlayerbotNearby::Decline(bot->GetGUID());
+        return;
+    }
+
     // A bot in its capital stays until it sets out again; one on a voyage until it arrives.
     if (_questState.Journeying() || _questState.Visiting() || _questState.Voyaging())
         return;
 
+    // Bots tied to a human's zone keep to it: new quest givers there, back there after the capital.
+    bool tied = RandomPlayerbotNearby::TiedTarget(bot->GetGUID(), nearby);
+    // Quests may lead a little past the zone border; only a bot far from its humans is brought back.
+    float humanDistance = tied ? RandomPlayerbotNearby::NearestHuman(nearby, bot->GetMapId(), bot->GetPositionX(),
+        bot->GetPositionY()) : -1.0f;
+    bool inTiedZone = tied && ((bot->GetMapId() == nearby.Map && bot->GetZoneId() == nearby.Zone) ||
+        (humanDistance >= 0.0f && humanDistance < RandomPlayerbotNearbyPolicy::JourneyRange));
+
     // A questing bot with nothing left around it moves on to another quest giver.
     if (_questState.WantsRelocation.exchange(false) && _soloActive.load() && !bot->GetGroup() &&
-        level > RandomPlayerbotLevels::StartZoneLevel && RandomPlayerbotQuests::RelocateToGiver(*bot, &_questState))
+        level > RandomPlayerbotLevels::StartZoneLevel &&
+        (tied ? RandomPlayerbotQuests::RelocateToGiver(*bot, &_questState, &nearby) ||
+            (!inTiedZone && RandomPlayerbotProgression::Relocate(*bot, &_questState, &nearby)) :
+            RandomPlayerbotQuests::RelocateToGiver(*bot, &_questState)))
     {
         _progressFarTeleport = bot->IsBeingTeleportedFar();
         _soloHomeReset = true;
@@ -2023,13 +2063,13 @@ void PlayerbotSessionBehavior::UpdateRandomProgression()
     }
 
     // Only ungrouped grinders move; start-zone levels stay where they were created.
-    if (!_soloActive.load() || bot->GetGroup() || level <= RandomPlayerbotLevels::StartZoneLevel ||
-        RandomPlayerbotProgression::InFittingZone(*bot))
+    if (!_soloActive.load() || bot->GetGroup() || inTiedZone ||
+        (!tied && (level <= RandomPlayerbotLevels::StartZoneLevel || RandomPlayerbotProgression::InFittingZone(*bot))))
         return;
     if (_progressRelocateMs && getMSTimeDiff(_progressRelocateMs, now) < 60000)
         return;
     _progressRelocateMs = now ? now : 1;
-    if (RandomPlayerbotProgression::Relocate(*bot, &_questState))
+    if (RandomPlayerbotProgression::Relocate(*bot, &_questState, tied ? &nearby : nullptr))
     {
         _progressFarTeleport = bot->IsBeingTeleportedFar();
         _soloHomeReset = true;
