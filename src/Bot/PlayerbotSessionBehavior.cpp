@@ -14,6 +14,7 @@
 #include "../Ai/Base/PlayerbotPartyBuffStrategy.h"
 #include "../Ai/Base/PlayerbotReadyCheckSupplies.h"
 #include "../Ai/Base/PlayerbotRoles.h"
+#include "../Ai/Base/PlayerbotGroupHeal.h"
 #include "Chat.h"
 #include "WorldSession.h"
 #include "Creature.h"
@@ -41,11 +42,15 @@
 #include "RotationAiObjectContext.h"
 #include "World.h"
 #include "Random.h"
+#include "Random/RandomPlayerbotCapital.h"
+#include "Random/RandomPlayerbotCrossings.h"
 #include "Random/RandomPlayerbotMgr.h"
 #include "Random/RandomPlayerbotGrind.h"
 #include "Random/RandomPlayerbotGrindTarget.h"
 #include "Random/RandomPlayerbotLevels.h"
 #include "Random/RandomPlayerbotProgression.h"
+#include "Random/RandomPlayerbotNearby.h"
+#include "Random/RandomPlayerbotNearbyPolicy.h"
 #include "WorldPacket.h"
 #include "../Ai/Base/PlayerbotItemUsage.h"
 #include "WarriorAiObjectContext.h"
@@ -633,7 +638,29 @@ void PlayerbotSessionBehavior::UpdateWorld()
     PlayerbotRepair::Update(_session, _repairCommands);
     PlayerbotQuestAccept::Update(_session, _questAcceptCommands);
     PlayerbotQuestShare::Update(_session, _questShareAttempt);
-    if (!PlayerbotModuleLootRollEnabled()) _rollCommands.Cancel();
+    if (RandomPlayerbotMgr::IsRandomAccount(_session.GetAccountId()))
+    {
+        // Random bots always roll greed, so the humans in their group get first pick and no roll waits on them.
+        _rollCommands.Cancel();
+        Player* bot = _session.GetPlayer();
+        Group* group = bot ? bot->GetGroup() : nullptr;
+        uint32 now = getMSTime();
+        PlayerbotLootRoll roll;
+        if (group && bot->IsInWorld() && !bot->IsBeingTeleported() && uint32(now - _rollPollTime) >= 500 &&
+            (_rollPollTime = now, group->GetPlayerbotPendingLootRoll(*bot, roll)))
+        {
+            uint8 choice = PlayerbotLootRoll::Admits(true, roll.Mask, ROLL_GREED) ? uint8(ROLL_GREED) : uint8(ROLL_PASS);
+            if (group->ValidatePlayerbotLootVote(*bot, roll, choice))
+            {
+                WorldPacket packet(CMSG_LOOT_ROLL, 13);
+                packet << ObjectGuid(roll.Roll) << uint32(roll.Slot) << choice;
+                _session.HandleLootRoll(packet);
+                TC_LOG_INFO("module.playerbots", "PB-ROLL: %s rolled %s on item %u", bot->GetName().c_str(),
+                    choice == ROLL_GREED ? "greed" : "pass", roll.Entry);
+            }
+        }
+    }
+    else if (!PlayerbotModuleLootRollEnabled()) _rollCommands.Cancel();
     else
     {
         Player* bot = _session.GetPlayer();
@@ -942,14 +969,14 @@ void PlayerbotSessionBehavior::UpdateServerOriginMovement(uint32 diff)
             _serverOriginAutoAssistEnabled.store(true);
             _serverOriginFollowTraceRemainingMs = 60000;
             _serverOriginFollowTraceSampleTimerMs = 0;
-            TC_LOG_INFO("module.playerbots", "PB-01: %s following %s", _player->GetName().c_str(), owner->GetName().c_str());
+            TC_LOG_DEBUG("module.playerbots", "PB-01: %s following %s", _player->GetName().c_str(), owner->GetName().c_str());
             if (_player->getClass() == CLASS_PRIEST)
                 PlayerbotPriest::LogKnownAbilities(*_player);
         }
         else
         {
             hold(false);
-            TC_LOG_INFO("module.playerbots", "PB-01: follow target %u unavailable on bot map; holding", uint32(request));
+            TC_LOG_DEBUG("module.playerbots", "PB-01: follow target %u unavailable on bot map; holding", uint32(request));
         }
     }
 
@@ -968,13 +995,13 @@ void PlayerbotSessionBehavior::UpdateServerOriginMovement(uint32 diff)
             else if (owner && !owner->IsAlive())
                 TC_LOG_INFO("module.playerbots", "PB-DEATH: human owner %s died; bot %s holding", owner->GetName().c_str(), _player->GetName().c_str());
             else
-                TC_LOG_INFO("module.playerbots", "PB-01: follow target left bot map; holding");
+                TC_LOG_DEBUG("module.playerbots", "PB-01: follow target left bot map; holding");
         }
         else if (_serverOriginFollowTraceRemainingMs)
         {
             if (_serverOriginFollowTraceSampleTimerMs <= diff)
             {
-                TC_LOG_INFO("module.playerbots", "PB-01 trace: t=%us owner=(%.2f,%.2f,%.2f) bot=(%.2f,%.2f,%.2f) distance=%.1f ownerFlags=%u botMotion=%u",
+                TC_LOG_DEBUG("module.playerbots", "PB-01 trace: t=%us owner=(%.2f,%.2f,%.2f) bot=(%.2f,%.2f,%.2f) distance=%.1f ownerFlags=%u botMotion=%u",
                     (60000 - _serverOriginFollowTraceRemainingMs) / 1000,
                     owner->GetPositionX(), owner->GetPositionY(), owner->GetPositionZ(),
                     _player->GetPositionX(), _player->GetPositionY(), _player->GetPositionZ(),
@@ -987,8 +1014,10 @@ void PlayerbotSessionBehavior::UpdateServerOriginMovement(uint32 diff)
 
             _serverOriginFollowTraceRemainingMs = _serverOriginFollowTraceRemainingMs > diff ? _serverOriginFollowTraceRemainingMs - diff : 0;
         }
+        // A dungeon tank walking ahead to the next pack moves on its own (RandomPlayerbotDungeon::SelectPull).
         if (owner && owner->IsAlive() && _player->IsAlive() && !resting && !looting && !mount.BlockFollow && !_serverOriginAttacking.load() &&
-            !_player->IsInCombat() && _serverOriginSupportReachGuid.IsEmpty() && PlayerbotCombatMovement::CanMove(*_player))
+            !_player->IsInCombat() && _serverOriginSupportReachGuid.IsEmpty() && !_dungeon.Leading &&
+            PlayerbotCombatMovement::CanMove(*_player))
         {
             PlayerbotGroup::FollowPosition position = PlayerbotGroup::PositionFor(*_player, *owner);
             bool usePath = PlayerbotGroup::ShouldPathCatchUp(_serverOriginPathCatchUpActive, _player->GetExactDist2d(owner));
@@ -1049,8 +1078,32 @@ void PlayerbotSessionBehavior::UpdateServerOriginParty()
         }
     }
 
-    if (_player->GetGroup())
+    if (Group* group = _player->GetGroup())
+    {
+        if (group->isLFGGroup() && RandomPlayerbotMgr::IsRandomAccount(_session.GetAccountId()))
+        {
+            uint32 controllerGuidLow = _serverOriginPartyControllerGuidLow.load();
+            if (!controllerGuidLow)
+                AdoptDungeonGroupHuman(*group);
+            else if (!_serverOriginFollowTargetGuidLow.load() && !_serverOriginMovementRequest.load() &&
+                _player->IsAlive() && !_player->IsInCombat() && !_player->IsBeingTeleported() && !_ai.IsStaying() &&
+                !_serverOriginAttacking.load())
+            {
+                // Back on its feet after a death (resurrected, or in again at the entrance after running back):
+                // the bot goes to its human however far away, once the human is alive in the same dungeon.
+                Player* human = _player->GetMap()->GetPlayer(ObjectGuid::Create<HighGuid::Player>(controllerGuidLow));
+                if (human && human->IsAlive() && !human->IsBeingTeleported())
+                {
+                    _serverOriginRecoveryOwnerGuidLow = 0;
+                    RequestServerOriginFollow(controllerGuidLow);
+                    _serverOriginPartyControllerGuidLow.store(controllerGuidLow);
+                    TC_LOG_INFO("module.playerbots", "PB-LFG: %s back with %s after a death", _player->GetName().c_str(),
+                        human->GetName().c_str());
+                }
+            }
+        }
         return;
+    }
 
     Group* invitation = _player->GetGroupInvite();
     if (!invitation)
@@ -1090,11 +1143,40 @@ void PlayerbotSessionBehavior::UpdateServerOriginParty()
     }
 }
 
+void PlayerbotSessionBehavior::AdoptDungeonGroupHuman(Group& group)
+{
+    // A dungeon-finder group has no invitation to adopt a controller from: the bot follows a human in its dungeon,
+    // the leader first, once both are on the same map.
+    Player* bot = _session.GetPlayer();
+    Player* human = nullptr;
+    for (GroupReference* ref = group.GetFirstMember(); ref; ref = ref->next())
+    {
+        Player* member = ref->GetSource();
+        if (!member || member == bot || member->GetSession()->IsServerOrigin() || !member->IsInWorld() ||
+            member->GetMap() != bot->GetMap())
+            continue;
+        if (!human || group.IsLeader(member->GetGUID()))
+            human = member;
+    }
+    if (!human)
+        return;
+    uint32 humanGuidLow = human->GetGUID().GetCounter();
+    _serverOriginPartyLeaderGuidLow = humanGuidLow;
+    RequestServerOriginCease();
+    if (human->IsAlive() && bot->IsAlive())
+        RequestServerOriginFollow(humanGuidLow);
+    else
+        RequestServerOriginHold();
+    _serverOriginPartyControllerGuidLow.store(humanGuidLow);
+    TC_LOG_INFO("module.playerbots", "PB-LFG: %s follows %s in its dungeon group", bot->GetName().c_str(), human->GetName().c_str());
+    PlayerbotGroup::GreetOnJoin(*bot, *human);
+}
+
 void PlayerbotSessionBehavior::UpdateServerOriginResurrection()
 {
     Player* bot = _ai.GetBot();
-    if (!bot || bot->IsAlive() || !bot->IsResurrectRequested() ||
-        !PlayerbotModuleEnginePriestHealEnabled())
+    // Any bot accepts a resurrection from its party, whatever the priest healing setting.
+    if (!bot || bot->IsAlive() || !bot->IsResurrectRequested())
         return;
 
     Group* group = bot->GetGroup();
@@ -1234,6 +1316,8 @@ void PlayerbotSessionBehavior::UpdateServerOriginCombat(uint32 diff)
             _serverOriginHealCheckTimer = 750;
             if (UpdateSupportReach())
                 return;
+            if (!solo && PlayerbotGroupHeal::Try(*_player, _ai.GetController()))
+                return;
             if (hybridHealer)
                 PlayerbotHybridHealer::HealParty(*_player, _ai.GetController());
             else if (_engine && PlayerbotModuleEnginePriestHealEnabled())
@@ -1258,7 +1342,7 @@ void PlayerbotSessionBehavior::UpdateServerOriginCombat(uint32 diff)
         _ai.ClearCurrentTarget();
         _serverOriginSupportReachGuid.Clear();
         if (_serverOriginAttacking.exchange(false))
-            TC_LOG_INFO("module.playerbots", "PB-02: %s ceased attack", _player->GetName().c_str());
+            TC_LOG_DEBUG("module.playerbots", "PB-02: %s ceased attack", _player->GetName().c_str());
         _serverOriginCombatTargetGuid.Clear();
         _serverOriginAutoAssistedAttack = false;
         _serverOriginActionCheckTimer = 0;
@@ -1333,7 +1417,7 @@ void PlayerbotSessionBehavior::UpdateServerOriginCombat(uint32 diff)
             _serverOriginMeleeStance = tanking ? 2 : 1;
             _player->GetMotionMaster()->MoveChase(target, std::nullopt, ChaseAngle(PlayerbotGroup::MeleeChaseAngle(tanking)));
         }
-        TC_LOG_INFO("module.playerbots", "PB-02: %s %s %s", _player->GetName().c_str(), autoAssisted ? "auto-assisting" : "attacking", target->GetName().c_str());
+        TC_LOG_DEBUG("module.playerbots", "PB-02: %s %s %s", _player->GetName().c_str(), autoAssisted ? "auto-assisting" : "attacking", target->GetName().c_str());
         if (_player->getClass() == CLASS_PRIEST)
             PlayerbotPriest::LogKnownAbilities(*_player);
         else if (rotation)
@@ -1356,7 +1440,7 @@ void PlayerbotSessionBehavior::UpdateServerOriginCombat(uint32 diff)
         Creature* target = selected ? selected->ToCreature() : nullptr;
         if (!validTarget(owner, target))
         {
-            TC_LOG_INFO("module.playerbots", "PB-02: attack rejected; selected=%s ownerDist=%.1f botTargetDist=%.1f ownerTargetDist=%.1f targetAlive=%u validTarget=%u lineOfSight=%u",
+            TC_LOG_DEBUG("module.playerbots", "PB-02: attack rejected; selected=%s ownerDist=%.1f botTargetDist=%.1f ownerTargetDist=%.1f targetAlive=%u validTarget=%u lineOfSight=%u",
                 selected ? selected->GetName().c_str() : "none", owner ? _player->GetDistance(owner) : -1.0f,
                 target ? _player->GetDistance(target) : -1.0f, owner && target ? owner->GetDistance(target) : -1.0f,
                 target && target->IsAlive(), target && _player->IsValidAttackTarget(target), target && _player->IsWithinLOSInMap(target));
@@ -1365,8 +1449,36 @@ void PlayerbotSessionBehavior::UpdateServerOriginCombat(uint32 diff)
         else
         {
             if (!beginAttack(target, false))
-                TC_LOG_INFO("module.playerbots", "PB-02: attack rejected by core combat rules");
+                TC_LOG_DEBUG("module.playerbots", "PB-02: attack rejected by core combat rules");
         }
+    }
+
+    // Random bots in a dungeon with a human: step out of harmful areas, keep the moon controlled,
+    // the tank pulls and marks, everyone drinks between fights.
+    uint32 const now = getMSTime();
+    Player* dungeonHuman = solo ? nullptr : RandomPlayerbotDungeon::Human(*_player, _session.GetAccountId());
+    bool const dungeonTank = dungeonHuman && RandomPlayerbotDungeon::IsTank(*_player);
+    if (dungeonHuman && _player->IsAlive() && !_player->IsBeingTeleported())
+    {
+        if (RandomPlayerbotDungeon::AvoidHazards(*_player, *dungeonHuman, _dungeon, now))
+        {
+            _serverOriginMeleeStance = 0; // chase again once out
+            return;
+        }
+        if (!dungeonTank && RandomPlayerbotDungeon::CrowdControl(*_player, _dungeon, now))
+            return;
+        bool const wasLeading = _dungeon.Leading;
+        if (dungeonTank && !request && !_serverOriginAttacking.load())
+            if (Creature* pull = RandomPlayerbotDungeon::SelectPull(*_player, *dungeonHuman, _dungeon, now))
+                if (beginAttack(pull, false))
+                    RandomPlayerbotDungeon::Pulled(*_player, *pull, _dungeon, now);
+        if (wasLeading && !_dungeon.Leading)
+            _serverOriginFormationSignature = 0; // follow the human again
+    }
+    if (_dungeon.Leading && (!dungeonTank || !_player->IsAlive() || _player->IsBeingTeleported()))
+    {
+        RandomPlayerbotDungeon::StopLeading(*_player, _dungeon);
+        _serverOriginFormationSignature = 0;
     }
 
     if (!request && !_serverOriginAttacking.load() && _serverOriginAutoAssistEnabled.load())
@@ -1375,7 +1487,9 @@ void PlayerbotSessionBehavior::UpdateServerOriginCombat(uint32 diff)
             _serverOriginAssistCheckTimer -= diff;
         else
         {
-            _serverOriginAssistCheckTimer = 500;
+            // In a dungeon each bot joins a fight after its own short reaction time.
+            _serverOriginAssistCheckTimer = dungeonHuman ?
+                RandomPlayerbotDungeonPolicy::ReactMs(_player->GetGUID().GetCounter(), now / 1000) : 500;
             uint32 ownerGuidLow = _serverOriginFollowTargetGuidLow.load();
             Player* owner = ownerGuidLow ? _player->GetMap()->GetPlayer(ObjectGuid::Create<HighGuid::Player>(ownerGuidLow)) : nullptr;
             Unit* selected = owner ? owner->GetSelectedUnit() : nullptr;
@@ -1415,10 +1529,13 @@ void PlayerbotSessionBehavior::UpdateServerOriginCombat(uint32 diff)
                     !_ai.LootPursuit().Active() && !_player->IsNonMeleeSpellCast(false) && !_player->IsMounted() &&
                     RandomPlayerbotGrind::ReadyToPull(false, _player->GetHealthPct(), mana, usesMana))
                 {
-                    // Mobs an open quest needs first, from further out.
-                    target = RandomPlayerbotQuests::SelectQuestTarget(*_player);
-                    if (!target)
-                        target = RandomPlayerbotGrind::SelectTarget(*_player);
+                    // Mobs an open quest needs first, from further out; none on a journey.
+                    if (!_questState.Journeying() && !_questState.Visiting() && !_questState.Voyaging())
+                    {
+                        target = RandomPlayerbotQuests::SelectQuestTarget(*_player);
+                        if (!target)
+                            target = RandomPlayerbotGrind::SelectTarget(*_player);
+                    }
                 }
             }
         }
@@ -1438,6 +1555,11 @@ void PlayerbotSessionBehavior::UpdateServerOriginCombat(uint32 diff)
 
     if (!_serverOriginAttacking.load())
         tickPriest();
+
+    if (dungeonHuman && !_serverOriginAttacking.load() && !_player->IsInCombat() &&
+        !PlayerbotTargetSelection::HasNearbyPartyCombat(*_player, *dungeonHuman) &&
+        RandomPlayerbotDungeon::TakeBreak(_ai, *_player, _dungeon, now))
+        return;
 
     if (!_serverOriginAttacking.load() && _serverOriginFollowTargetGuidLow.load() && !_player->IsInCombat())
     {
@@ -1495,15 +1617,23 @@ void PlayerbotSessionBehavior::UpdateServerOriginCombat(uint32 diff)
             if (target && !target->IsAlive())
             {
                 _ai.RecordDefeatedCreature(target->GetGUID(), getMSTime());
-                TC_LOG_INFO("module.playerbots", "PB-02: %s target died; returning to follow", _player->GetName().c_str());
+                TC_LOG_DEBUG("module.playerbots", "PB-02: %s target died; returning to follow", _player->GetName().c_str());
             }
             else if (target && PlayerbotTargetSelection::IsProtectedTarget(*target))
-                TC_LOG_INFO("module.playerbots", "PB-02: %s target protected by control; returning to follow", _player->GetName().c_str());
+                TC_LOG_DEBUG("module.playerbots", "PB-02: %s target protected by control; returning to follow", _player->GetName().c_str());
             else if (ownerBeyondLeash || targetBeyondLeash)
-                TC_LOG_INFO("module.playerbots", "PB-02: %s exceeded combat leash; returning to follow", _player->GetName().c_str());
+                TC_LOG_DEBUG("module.playerbots", "PB-02: %s exceeded combat leash; returning to follow", _player->GetName().c_str());
             cease();
             tickPriest();
             return;
+        }
+
+        if (dungeonTank)
+        {
+            // A pull starts as an own attack; once the pack fights the group the tank protects it like any fight.
+            if (!_serverOriginAutoAssistedAttack && PlayerbotTargetSelection::IsEngagedWithAttachedParty(*_player, *owner, *target))
+                _serverOriginAutoAssistedAttack = true;
+            RandomPlayerbotDungeon::UpdateMarks(*_player, target, _dungeon, now);
         }
 
         if (_player->getClass() == CLASS_PRIEST)
@@ -1598,6 +1728,9 @@ void PlayerbotSessionBehavior::UpdateServerOriginCombat(uint32 diff)
             return;
         }
 
+        if (PlayerbotClassRotation::ExecuteAoe(*_player, *target))
+            return;
+
         if (_player->getClass() == CLASS_MAGE)
         {
             if (_ai.NeedsSpellChaseRefresh() && PlayerbotCombatMovement::RefreshSpellChase(_ai))
@@ -1623,7 +1756,10 @@ void PlayerbotSessionBehavior::UpdateServerOriginCombat(uint32 diff)
         bool tanking = PlayerbotCombatMovement::UsesFrontPosition(
             target->GetVictim() == _player, PlayerbotRoles::IsTank(*_player));
         uint8 stance = tanking ? 2 : 1;
-        if (stance != _serverOriginMeleeStance && PlayerbotCombatMovement::CanMove(*_player))
+        // Melee does not follow its target back into a harmful area; the tank does.
+        bool hazardAtTarget = dungeonHuman && !tanking && stance != _serverOriginMeleeStance &&
+            RandomPlayerbotDungeon::HazardAt(*_player, target->GetPosition());
+        if (stance != _serverOriginMeleeStance && !hazardAtTarget && PlayerbotCombatMovement::CanMove(*_player))
         {
             _player->GetMotionMaster()->MoveChase(target, std::nullopt, ChaseAngle(PlayerbotGroup::MeleeChaseAngle(tanking)));
             _serverOriginMeleeStance = stance;
@@ -1690,6 +1826,12 @@ void PlayerbotSessionBehavior::UpdateSoloController()
         // A human took over (invite or follow); hand control back to the party path.
         if (_ai.GetController() == bot)
             _ai.ClearController();
+        // A journey is dropped: the bot goes where its party goes.
+        _questState.Trip = {};
+        _questState.TripFailed = false;
+        RandomPlayerbotCapital::Abort(_questState);
+        RandomPlayerbotCrossings::Abort(*bot, _questState);
+        RandomPlayerbotQuests::Dismount(*bot, _questState);
         _soloRecovering = false;
         _soloDeadMs = 0;
     }
@@ -1713,7 +1855,7 @@ void PlayerbotSessionBehavior::UpdateSoloGrind(uint32 diff)
         bot->SpawnCorpseBones();
         _soloRecovering = true;
         _soloWanderTimer = RandomPlayerbotGrind::WanderDelayMs(frand(0.0f, 1.0f));
-        TC_LOG_INFO("module.playerbots", "PB-RANDOM: %s revived in place", bot->GetName().c_str());
+        TC_LOG_DEBUG("module.playerbots", "PB-RANDOM: %s revived in place", bot->GetName().c_str());
         return;
     }
     _soloDeadMs = 0;
@@ -1724,6 +1866,10 @@ void PlayerbotSessionBehavior::UpdateSoloGrind(uint32 diff)
     if (_serverOriginAttacking.load() || bot->IsInCombat() || _ai.GetRestSpellId() ||
         _ai.LootRequests().Pending() || _ai.LootPursuit().Active() || bot->IsNonMeleeSpellCast(false) ||
         (bot->IsMounted() && !_questState.Riding) || bot->IsInFlight())
+        return;
+
+    // A voyage goes on before resting: a bot aboard a ship must get off at its stop.
+    if (RandomPlayerbotQuests::Enabled() && RandomPlayerbotCrossings::Update(*bot, _questState, getMSTime()))
         return;
 
     int32 maximum = bot->GetMaxPower(POWER_MANA);
@@ -1747,7 +1893,10 @@ void PlayerbotSessionBehavior::UpdateSoloGrind(uint32 diff)
             bot->SetStandState(UNIT_STAND_STATE_STAND);
     }
 
-    // Quest givers and quest mobs come before idle wandering.
+    // A capital visit comes before questing; quest givers and quest mobs come before idle wandering.
+    if (_soloHomeSet && RandomPlayerbotQuests::Enabled() && PlayerbotCombatMovement::CanMove(*bot) &&
+        RandomPlayerbotCapital::Update(_session, *bot, _questState, _soloHome, getMSTime()))
+        return;
     if (_soloHomeSet && RandomPlayerbotQuests::Enabled() && PlayerbotCombatMovement::CanMove(*bot) &&
         RandomPlayerbotQuests::Update(_session, *bot, _questState, _soloHome, getMSTime()))
         return;
@@ -1781,8 +1930,9 @@ void PlayerbotSessionBehavior::UpdateRandomProgression()
         !RandomPlayerbotMgr::IsRandomAccount(_session.GetAccountId()))
         return;
 
-    // A relocation to another map needs the client's worldport acknowledgement.
-    if (_progressFarTeleport && bot->IsBeingTeleportedFar())
+    // A relocation, hearthstone, ship, portal or dungeon-finder teleport to another map needs the client's worldport
+    // acknowledgement; a random bot has no client, so every far teleport is acknowledged here.
+    if (bot->IsBeingTeleportedFar())
     {
         _progressFarTeleport = false;
         _session.HandleMoveWorldportAck();
@@ -1841,9 +1991,71 @@ void PlayerbotSessionBehavior::UpdateRandomProgression()
     if (bot->IsInCombat())
         return;
 
+    // Hunters created without a pet tame one, so Call Pet and Revive Pet have something to bring.
+    if (!_hunterPetChecked && !bot->IsMounted() && !bot->IsInFlight())
+    {
+        _hunterPetChecked = true;
+        RandomPlayerbotProgression::EnsureHunterPet(*bot);
+    }
+    if (getMSTimeDiff(_hunterPetKeptMs, now) >= 10000)
+    {
+        _hunterPetKeptMs = now;
+        RandomPlayerbotProgression::KeepHunterPet(*bot);
+    }
+
+    // A journey that got stuck ends with a teleport to its goal; one under way is left alone.
+    if (_questState.TripFailed.load())
+    {
+        if (RandomPlayerbotQuests::FinishFailedTrip(*bot, _questState))
+            _progressFarTeleport = bot->IsBeingTeleportedFar();
+        _soloHomeReset = true;
+        return;
+    }
+    // Sent to a zone where a human plays: brought to its level and placed near the humans, out of sight.
+    RandomPlayerbotNearby::Target nearby;
+    if (RandomPlayerbotNearby::TakeMove(bot->GetGUID(), nearby))
+    {
+        if (_questState.Journeying() || _questState.Visiting() || _questState.Voyaging() || bot->GetGroup() ||
+            !_soloActive.load())
+        {
+            RandomPlayerbotNearby::Decline(bot->GetGUID());
+            return;
+        }
+        if (!RandomPlayerbotNearbyPolicy::GoesAsIs(level, nearby.Level) && level < nearby.Level)
+        {
+            RandomPlayerbotProgression::Initialize(*bot, nearby.Level);
+            RandomPlayerbotNearby::NoteLift();
+            _progressLevel = bot->getLevel();
+            level = _progressLevel;
+        }
+        if (RandomPlayerbotProgression::Relocate(*bot, &_questState, &nearby))
+        {
+            _progressFarTeleport = bot->IsBeingTeleportedFar();
+            _soloHomeReset = true;
+        }
+        else
+            RandomPlayerbotNearby::Decline(bot->GetGUID());
+        return;
+    }
+
+    // A bot in its capital stays until it sets out again; one on a voyage until it arrives.
+    if (_questState.Journeying() || _questState.Visiting() || _questState.Voyaging())
+        return;
+
+    // Bots tied to a human's zone keep to it: new quest givers there, back there after the capital.
+    bool tied = RandomPlayerbotNearby::TiedTarget(bot->GetGUID(), nearby);
+    // Quests may lead a little past the zone border; only a bot far from its humans is brought back.
+    float humanDistance = tied ? RandomPlayerbotNearby::NearestHuman(nearby, bot->GetMapId(), bot->GetPositionX(),
+        bot->GetPositionY()) : -1.0f;
+    bool inTiedZone = tied && ((bot->GetMapId() == nearby.Map && bot->GetZoneId() == nearby.Zone) ||
+        (humanDistance >= 0.0f && humanDistance < RandomPlayerbotNearbyPolicy::JourneyRange));
+
     // A questing bot with nothing left around it moves on to another quest giver.
     if (_questState.WantsRelocation.exchange(false) && _soloActive.load() && !bot->GetGroup() &&
-        level > RandomPlayerbotLevels::StartZoneLevel && RandomPlayerbotQuests::RelocateToGiver(*bot))
+        level > RandomPlayerbotLevels::StartZoneLevel &&
+        (tied ? RandomPlayerbotQuests::RelocateToGiver(*bot, &_questState, &nearby) ||
+            (!inTiedZone && RandomPlayerbotProgression::Relocate(*bot, &_questState, &nearby)) :
+            RandomPlayerbotQuests::RelocateToGiver(*bot, &_questState)))
     {
         _progressFarTeleport = bot->IsBeingTeleportedFar();
         _soloHomeReset = true;
@@ -1851,13 +2063,13 @@ void PlayerbotSessionBehavior::UpdateRandomProgression()
     }
 
     // Only ungrouped grinders move; start-zone levels stay where they were created.
-    if (!_soloActive.load() || bot->GetGroup() || level <= RandomPlayerbotLevels::StartZoneLevel ||
-        RandomPlayerbotProgression::InFittingZone(*bot))
+    if (!_soloActive.load() || bot->GetGroup() || inTiedZone ||
+        (!tied && (level <= RandomPlayerbotLevels::StartZoneLevel || RandomPlayerbotProgression::InFittingZone(*bot))))
         return;
     if (_progressRelocateMs && getMSTimeDiff(_progressRelocateMs, now) < 60000)
         return;
     _progressRelocateMs = now ? now : 1;
-    if (RandomPlayerbotProgression::Relocate(*bot))
+    if (RandomPlayerbotProgression::Relocate(*bot, &_questState, tied ? &nearby : nullptr))
     {
         _progressFarTeleport = bot->IsBeingTeleportedFar();
         _soloHomeReset = true;
