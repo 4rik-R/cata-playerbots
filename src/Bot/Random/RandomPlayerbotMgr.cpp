@@ -5,17 +5,29 @@
  * Released under GNU GPL v2 or any later version.
  */
 #include "RandomPlayerbotMgr.h"
+#include "RandomPlayerbotCapital.h"
+#include "RandomPlayerbotChat.h"
+#include "RandomPlayerbotCrossings.h"
 #include "RandomPlayerbotFactory.h"
+#include "RandomPlayerbotLfg.h"
+#include "RandomPlayerbotDungeon.h"
+#include "RandomPlayerbotLfgPolicy.h"
+#include "RandomPlayerbotNearby.h"
+#include "RandomPlayerbotNearbyPolicy.h"
+#include "RandomPlayerbotProgression.h"
+#include "RandomPlayerbotQuests.h"
 #include "NativeCharacterCreationReceipt.h"
 #include "AccountMgr.h"
 #include "CharacterCache.h"
 #include "DatabaseEnv.h"
 #include "Log.h"
 #include "../../Script/PlayerbotConfig.h"
+#include "ObjectAccessor.h"
 #include "ObjectMgr.h"
 #include "Random.h"
 #include "World.h"
 #include "WorldSession.h"
+#include "Player.h"
 #include <memory>
 #include <shared_mutex>
 #include <unordered_set>
@@ -42,8 +54,15 @@ namespace
     RandomPlayerbotSettings Settings;
     std::vector<RandomBotSlot> Slots;
     uint32 Timer = 0;
+    uint32 LfgTimer = 0;
+    uint32 ChatTimer = 0;
+    uint32 NearbyTimer = 0;
+    constexpr uint32 ChatPaceMs = 500;
     bool Paused = false;
+    bool ResetPending = false;
+    bool ResumeAfterReset = false;
     bool GateWarningLogged = false;
+    bool DeathKnightWarningLogged = false;
     uint32 LastOnline = 0;
     uint32 LastProvisioning = 0;
 
@@ -105,6 +124,8 @@ namespace
                 case State::Succeeded:
                     slot.GuidLow = slot.Receipt->GetCharacterGuidLow();
                     slot.Receipt.reset();
+                    // Death knights, Worgen and Goblins first log in at their capital.
+                    RandomPlayerbotProgression::PlaceInCapital(slot.GuidLow);
                     return;
                 default:
                     // Name taken, accounting failed or abandoned: re-read the account next interval.
@@ -126,9 +147,20 @@ namespace
         if (provisioning >= MaxProvisioningInFlight || sWorld->IsCharacterProvisioningAccount(slot.AccountId))
             return;
 
+        // Native creation refuses death knights on an account without a level 55 character
+        // unless CharacterCreating.MinLevelForDeathKnight is 0.
+        uint32 classMask = Settings.ClassMask;
+        if (sWorld->getIntConfig(CONFIG_CHARACTER_CREATING_MIN_LEVEL_FOR_DEATH_KNIGHT))
+        {
+            classMask = RandomPlayerbotClassesWithout(classMask, RandomPlayerbotDeathKnight);
+            if (!DeathKnightWarningLogged)
+                TC_LOG_INFO("module.playerbots", "Random playerbots: no death knights while "
+                    "CharacterCreating.MinLevelForDeathKnight is above 0.");
+            DeathKnightWarningLogged = true;
+        }
         for (uint32 attempt = 0; attempt < MaxNameAttempts; ++attempt)
         {
-            RandomPlayerbotProfile profile = RollRandomPlayerbotProfile(Settings.AllianceRatio, Roll);
+            RandomPlayerbotProfile profile = RollRandomPlayerbotProfile(Settings.AllianceRatio, Roll, classMask);
             std::string failure;
             auto appearance = RandomPlayerbotFactory::PreviewAppearance(profile.Race, profile.Class, profile.Gender, failure);
             if (!appearance)
@@ -157,6 +189,79 @@ namespace
     }
 }
 
+namespace
+{
+    // Prefix plus digits only, so accounts that merely start with the prefix are never touched.
+    bool IsRandomAccountName(std::string const& name)
+    {
+        std::string const& prefix = Settings.AccountPrefix;
+        if (name.size() <= prefix.size() || name.compare(0, prefix.size(), prefix) != 0)
+            return false;
+        for (std::size_t i = prefix.size(); i < name.size(); ++i)
+            if (name[i] < '0' || name[i] > '9')
+                return false;
+        return true;
+    }
+
+    // Runs once every random bot has logged out. Uses the native permanent delete,
+    // which also removes items, pets, mail and the character cache entry.
+    void FinishReset()
+    {
+        uint32 deleted = 0, accounts = 0;
+        QueryResult result = LoginDatabase.PQuery("SELECT id, username FROM account WHERE username LIKE '%s%%'",
+            Settings.AccountPrefix.c_str());
+        if (result)
+        {
+            do
+            {
+                uint32 accountId = (*result)[0].GetUInt32();
+                if (!IsRandomAccountName((*result)[1].GetString()))
+                    continue;
+                ++accounts;
+                QueryResult characters = CharacterDatabase.PQuery("SELECT guid FROM characters WHERE account=%u", accountId);
+                if (!characters)
+                    continue;
+                do
+                {
+                    ObjectGuid guid = ObjectGuid::Create<HighGuid::Player>((*characters)[0].GetUInt32());
+                    Player::DeleteFromDB(guid, accountId, true, true);
+                    ++deleted;
+                } while (characters->NextRow());
+            } while (result->NextRow());
+        }
+        // The deletes commit asynchronously; wait two passes before re-reading the accounts.
+        for (RandomBotSlot& slot : Slots)
+        {
+            slot = RandomBotSlot{};
+            slot.SkipIntervals = 2;
+        }
+        ResetPending = false;
+        Paused = !ResumeAfterReset;
+        TC_LOG_INFO("server.worldserver", "Random playerbots: deleted %u characters on %u %s accounts; new ones are created on the next passes.",
+            deleted, accounts, Settings.AccountPrefix.c_str());
+    }
+
+    bool AnyRandomBotOnline()
+    {
+        for (RandomBotSlot const& slot : Slots)
+            if ((slot.GuidLow && sWorld->FindServerOriginPlayerbot(ObjectGuid::Create<HighGuid::Player>(slot.GuidLow))) ||
+                (slot.AccountId && sWorld->FindSession(slot.AccountId)) || (slot.Receipt &&
+                (slot.Receipt->GetState() == NativeCharacterCreationReceipt::State::Pending ||
+                 slot.Receipt->GetState() == NativeCharacterCreationReceipt::State::Reconciling)))
+                return true;
+        return false;
+    }
+}
+
+void RandomPlayerbotMgr::RequestReset()
+{
+    ResumeAfterReset = !Paused;
+    ResetPending = true;
+    Paused = true;
+    StopAll(0);
+    Timer = Settings.IntervalMs;
+}
+
 void RandomPlayerbotMgr::Configure(RandomPlayerbotSettings const& settings)
 {
     Settings = ClampRandomPlayerbotSettings(settings);
@@ -175,6 +280,11 @@ void RandomPlayerbotMgr::Configure(RandomPlayerbotSettings const& settings)
 
 void RandomPlayerbotMgr::SetPaused(bool paused)
 {
+    if (ResetPending)
+    {
+        ResumeAfterReset = !paused; // applies once the reset is done
+        return;
+    }
     Paused = paused;
     if (paused)
         StopAll(0);
@@ -186,11 +296,59 @@ void RandomPlayerbotMgr::Update(uint32_t diff)
 {
     if (!Settings.Enabled)
         return;
+    // The dungeon finder is looked at more often than bots are admitted.
+    LfgTimer += diff;
+    if (LfgTimer >= RandomPlayerbotLfgPolicy::PaceMs && !Paused && !ResetPending && RandomPlayerbotProgression::Ready() &&
+        !sWorld->IsStopped() && !sWorld->IsShuttingDown())
+    {
+        LfgTimer = 0;
+        std::vector<Player*> bots;
+        for (RandomBotSlot const& slot : Slots)
+            if (slot.GuidLow)
+                if (Player* bot = ObjectAccessor::FindPlayerByLowGUID(slot.GuidLow))
+                    bots.push_back(bot);
+        RandomPlayerbotLfg::Update(bots);
+    }
+    ChatTimer += diff;
+    if (ChatTimer >= ChatPaceMs && RandomPlayerbotChat::Enabled() && !Paused && !ResetPending &&
+        !sWorld->IsStopped() && !sWorld->IsShuttingDown())
+    {
+        ChatTimer = 0;
+        std::vector<Player*> bots;
+        for (RandomBotSlot const& slot : Slots)
+            if (slot.GuidLow)
+                if (Player* bot = ObjectAccessor::FindPlayerByLowGUID(slot.GuidLow); bot && bot->IsInWorld())
+                    bots.push_back(bot);
+        RandomPlayerbotChat::Update(bots);
+    }
+    // A few bots are kept in every zone a human plays in.
+    NearbyTimer += diff;
+    if (NearbyTimer >= RandomPlayerbotNearbyPolicy::PaceMs && RandomPlayerbotNearby::Enabled() && !Paused &&
+        !ResetPending && RandomPlayerbotProgression::Ready() && !sWorld->IsStopped() && !sWorld->IsShuttingDown())
+    {
+        NearbyTimer = 0;
+        std::vector<Player*> bots;
+        for (RandomBotSlot const& slot : Slots)
+            if (slot.GuidLow)
+                if (Player* bot = ObjectAccessor::FindPlayerByLowGUID(slot.GuidLow); bot && bot->IsInWorld())
+                    bots.push_back(bot);
+        RandomPlayerbotNearby::Update(bots);
+    }
     Timer += diff;
     if (Timer < Settings.IntervalMs)
         return;
     Timer = 0;
-    if (Paused || sWorld->IsStopped() || sWorld->IsShuttingDown())
+    if (sWorld->IsStopped() || sWorld->IsShuttingDown())
+        return;
+    if (ResetPending)
+    {
+        if (AnyRandomBotOnline())
+            StopAll(0);
+        else
+            FinishReset();
+        return;
+    }
+    if (Paused)
         return;
     // Server-origin admission is gated by the managed (or dev) switch in the core.
     if (!sWorld->getBoolConfig(CONFIG_PLAYERBOTS_MANAGED_ENABLED) && !sWorld->getBoolConfig(CONFIG_PLAYERBOTS_DEV_ENABLED))
@@ -199,6 +357,16 @@ void RandomPlayerbotMgr::Update(uint32_t diff)
             TC_LOG_ERROR("module.playerbots", "Random playerbots need Playerbots.Managed.Enabled = 1; no bots admitted.");
         GateWarningLogged = true;
         return;
+    }
+
+    // Levelling indexes before the first admission, so bots are prepared on login.
+    if (RandomPlayerbotProgression::GetSettings().Enabled)
+        RandomPlayerbotProgression::BuildIndexes();
+    if (RandomPlayerbotQuests::Enabled())
+    {
+        RandomPlayerbotQuests::BuildIndex();
+        RandomPlayerbotCapital::BuildIndex();
+        RandomPlayerbotCrossings::BuildIndex();
     }
 
     if (Slots.size() > Settings.Count)
@@ -252,19 +420,29 @@ void RandomPlayerbotMgr::Update(uint32_t diff)
 
 std::string RandomPlayerbotMgr::Describe()
 {
-    uint32 accounts = 0, characters = 0, failing = 0;
+    uint32 accounts = 0, characters = 0, failing = 0, phased = 0;
     for (RandomBotSlot const& slot : Slots)
     {
         accounts += slot.AccountId ? 1 : 0;
         characters += slot.GuidLow ? 1 : 0;
         failing += slot.Failures ? 1 : 0;
+        if (slot.GuidLow)
+            if (Player* bot = ObjectAccessor::FindPlayerByLowGUID(slot.GuidLow))
+                phased += RandomPlayerbotProgression::InPhasedStart(*bot) ? 1 : 0;
     }
-    std::string state = !Settings.Enabled ? "disabled" : Paused ? "paused" : "running";
+    std::string state = !Settings.Enabled ? "disabled" : ResetPending ? "resetting" : Paused ? "paused" : "running";
     return "Random playerbots " + state + ": target " + std::to_string(Settings.Count) +
         ", accounts " + std::to_string(accounts) + ", characters " + std::to_string(characters) +
         ", creating " + std::to_string(LastProvisioning) + ", online " + std::to_string(LastOnline) +
-        ", with failures " + std::to_string(failing) +
-        ", grinding " + (PlayerbotModuleRandomGrindEnabled() ? "on" : "off") + ".";
+        ", with failures " + std::to_string(failing) + ", in start areas " + std::to_string(phased) +
+        ", grinding " + (PlayerbotModuleRandomGrindEnabled() ? "on" : "off") +
+        ", levels " + (RandomPlayerbotProgression::GetSettings().Enabled ?
+            std::to_string(RandomPlayerbotProgression::GetSettings().MinLevel) + "-" +
+            std::to_string(RandomPlayerbotProgression::GetSettings().MaxLevel) : std::string("off")) +
+        ", " + RandomPlayerbotQuests::Describe() + "; " + RandomPlayerbotCapital::Describe() + "; " +
+        RandomPlayerbotCrossings::Describe() + "; " + RandomPlayerbotLfg::Describe() + 
+        "; " + RandomPlayerbotDungeon::Describe() + "; " + RandomPlayerbotNearby::Describe() + "; " +
+        RandomPlayerbotChat::Describe() + ".";
 }
 
 bool RandomPlayerbotMgr::IsRandomAccount(uint32_t accountId)
