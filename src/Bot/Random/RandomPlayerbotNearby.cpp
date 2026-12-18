@@ -174,8 +174,9 @@ void RandomPlayerbotNearby::Update(std::vector<Player*> const& bots)
     std::map<uint64, uint32> present, onTheWay;
     for (Player* bot : bots)
         if (bot->IsInWorld() && !bot->GetMap()->Instanceable())
-            if (auto zone = Zones.find(KeyOf(bot->GetMapId(), bot->GetZoneId())); zone != Zones.end())
-                ++present[zone->first];
+            if (auto zone = Zones.find(KeyOf(bot->GetMapId(), bot->GetZoneId())); zone != Zones.end() &&
+                (!zone->second.Present || (zone->second.Teams & TeamOf(*bot))))
+                ++present[zone->first]; // the humans' own faction: the bots they meet and group with
     for (auto const& [guid, tie] : Ties)
     {
         Player* bot = online[guid];
@@ -210,8 +211,10 @@ void RandomPlayerbotNearby::Update(std::vector<Player*> const& bots)
             if (!GoesAsIs(level, target) &&
                 !Liftable(level, target, RandomPlayerbotLevels::MinimumLevel(bot->getRace(), bot->getClass())))
                 continue;
-            // The humans' own faction first: those are the ones they can group with.
-            uint32 cost = CandidateCost(level, target) + ((zone.Teams & team) ? 0 : 50);
+            // Only the humans' own faction: those are the ones they can group with.
+            if (!(zone.Teams & team))
+                continue;
+            uint32 cost = CandidateCost(level, target);
             candidates.emplace_back(cost, bot);
         }
         std::sort(candidates.begin(), candidates.end(),
