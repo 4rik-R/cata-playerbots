@@ -9,6 +9,8 @@
 #include "PlayerbotAddonProtocol.h"
 #include "RandomPlayerbotFactory.h"
 #include "RandomPlayerbotMgr.h"
+#include "RandomPlayerbotChat.h"
+#include "RandomPlayerbotNearby.h"
 #include "RandomPlayerbotProgression.h"
 #include "RandomPlayerbotQuests.h"
 #include "Config.h"
@@ -173,6 +175,14 @@ void LoadPlayerbotModuleSettings(World& world, bool moduleConfigsValid)
     // Questing runs inside the grind loop and places bots by level.
     RandomPlayerbotQuests::Configure(RandomGrindEnabled.load(std::memory_order_relaxed) && progression.Enabled &&
         sConfigMgr->GetBoolDefault("Playerbots.Random.Quest.Enabled", false));
+    // Bots kept in each zone a human plays in; needs questing or grinding to place them.
+    RandomPlayerbotNearby::Configure(progression.Enabled && RandomGrindEnabled.load(std::memory_order_relaxed) ?
+        uint32(std::max(0, sConfigMgr->GetIntDefault("Playerbots.Random.NearHumans", 0))) : 0);
+    RandomPlayerbotChat::Settings chat;
+    chat.Enabled = randomSettings.Enabled && sConfigMgr->GetBoolDefault("Playerbots.Chat.Enabled", false);
+    chat.ChatterMinMs = uint32(std::max(10, sConfigMgr->GetIntDefault("Playerbots.Chat.ChatterMinSeconds", 120))) * 1000;
+    chat.ChatterMaxMs = uint32(std::max(10, sConfigMgr->GetIntDefault("Playerbots.Chat.ChatterMaxSeconds", 240))) * 1000;
+    RandomPlayerbotChat::Configure(chat);
     SetPlayerbotAddonBridgeEnabled(moduleConfigsValid && sConfigMgr->GetBoolDefault("Playerbots.MultiBot.Enabled", false));
     world.setBoolConfig(CONFIG_PLAYERBOTS_DEV_ENABLED, moduleConfigsValid && sConfigMgr->GetBoolDefault("Playerbots.Dev.Enabled", false));
     world.setBoolConfig(CONFIG_PLAYERBOTS_DEV_GREETING_ENABLED, sConfigMgr->GetBoolDefault("Playerbots.Dev.GreetingOnJoin", true));

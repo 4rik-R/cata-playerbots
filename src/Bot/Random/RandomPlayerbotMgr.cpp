@@ -5,7 +5,15 @@
  * Released under GNU GPL v2 or any later version.
  */
 #include "RandomPlayerbotMgr.h"
+#include "RandomPlayerbotCapital.h"
+#include "RandomPlayerbotChat.h"
+#include "RandomPlayerbotCrossings.h"
 #include "RandomPlayerbotFactory.h"
+#include "RandomPlayerbotLfg.h"
+#include "RandomPlayerbotDungeon.h"
+#include "RandomPlayerbotLfgPolicy.h"
+#include "RandomPlayerbotNearby.h"
+#include "RandomPlayerbotNearbyPolicy.h"
 #include "RandomPlayerbotProgression.h"
 #include "RandomPlayerbotQuests.h"
 #include "NativeCharacterCreationReceipt.h"
@@ -46,6 +54,10 @@ namespace
     RandomPlayerbotSettings Settings;
     std::vector<RandomBotSlot> Slots;
     uint32 Timer = 0;
+    uint32 LfgTimer = 0;
+    uint32 ChatTimer = 0;
+    uint32 NearbyTimer = 0;
+    constexpr uint32 ChatPaceMs = 500;
     bool Paused = false;
     bool ResetPending = false;
     bool ResumeAfterReset = false;
@@ -284,6 +296,44 @@ void RandomPlayerbotMgr::Update(uint32_t diff)
 {
     if (!Settings.Enabled)
         return;
+    // The dungeon finder is looked at more often than bots are admitted.
+    LfgTimer += diff;
+    if (LfgTimer >= RandomPlayerbotLfgPolicy::PaceMs && !Paused && !ResetPending && RandomPlayerbotProgression::Ready() &&
+        !sWorld->IsStopped() && !sWorld->IsShuttingDown())
+    {
+        LfgTimer = 0;
+        std::vector<Player*> bots;
+        for (RandomBotSlot const& slot : Slots)
+            if (slot.GuidLow)
+                if (Player* bot = ObjectAccessor::FindPlayerByLowGUID(slot.GuidLow))
+                    bots.push_back(bot);
+        RandomPlayerbotLfg::Update(bots);
+    }
+    ChatTimer += diff;
+    if (ChatTimer >= ChatPaceMs && RandomPlayerbotChat::Enabled() && !Paused && !ResetPending &&
+        !sWorld->IsStopped() && !sWorld->IsShuttingDown())
+    {
+        ChatTimer = 0;
+        std::vector<Player*> bots;
+        for (RandomBotSlot const& slot : Slots)
+            if (slot.GuidLow)
+                if (Player* bot = ObjectAccessor::FindPlayerByLowGUID(slot.GuidLow); bot && bot->IsInWorld())
+                    bots.push_back(bot);
+        RandomPlayerbotChat::Update(bots);
+    }
+    // A few bots are kept in every zone a human plays in.
+    NearbyTimer += diff;
+    if (NearbyTimer >= RandomPlayerbotNearbyPolicy::PaceMs && RandomPlayerbotNearby::Enabled() && !Paused &&
+        !ResetPending && RandomPlayerbotProgression::Ready() && !sWorld->IsStopped() && !sWorld->IsShuttingDown())
+    {
+        NearbyTimer = 0;
+        std::vector<Player*> bots;
+        for (RandomBotSlot const& slot : Slots)
+            if (slot.GuidLow)
+                if (Player* bot = ObjectAccessor::FindPlayerByLowGUID(slot.GuidLow); bot && bot->IsInWorld())
+                    bots.push_back(bot);
+        RandomPlayerbotNearby::Update(bots);
+    }
     Timer += diff;
     if (Timer < Settings.IntervalMs)
         return;
@@ -313,7 +363,11 @@ void RandomPlayerbotMgr::Update(uint32_t diff)
     if (RandomPlayerbotProgression::GetSettings().Enabled)
         RandomPlayerbotProgression::BuildIndexes();
     if (RandomPlayerbotQuests::Enabled())
+    {
         RandomPlayerbotQuests::BuildIndex();
+        RandomPlayerbotCapital::BuildIndex();
+        RandomPlayerbotCrossings::BuildIndex();
+    }
 
     if (Slots.size() > Settings.Count)
         StopAll(Settings.Count);
@@ -385,7 +439,10 @@ std::string RandomPlayerbotMgr::Describe()
         ", levels " + (RandomPlayerbotProgression::GetSettings().Enabled ?
             std::to_string(RandomPlayerbotProgression::GetSettings().MinLevel) + "-" +
             std::to_string(RandomPlayerbotProgression::GetSettings().MaxLevel) : std::string("off")) +
-        ", " + RandomPlayerbotQuests::Describe() + ".";
+        ", " + RandomPlayerbotQuests::Describe() + "; " + RandomPlayerbotCapital::Describe() + "; " +
+        RandomPlayerbotCrossings::Describe() + "; " + RandomPlayerbotLfg::Describe() + 
+        "; " + RandomPlayerbotDungeon::Describe() + "; " + RandomPlayerbotNearby::Describe() + "; " +
+        RandomPlayerbotChat::Describe() + ".";
 }
 
 bool RandomPlayerbotMgr::IsRandomAccount(uint32_t accountId)
