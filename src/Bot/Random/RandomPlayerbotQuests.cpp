@@ -1548,7 +1548,7 @@ namespace
 // A giver in the tied zone: near the humans but out of their sight when one fits, else anywhere in the zone.
 Giver const* GiverInZone(Player& bot, uint32 level, RandomPlayerbotNearby::Target const& zone)
 {
-    std::vector<Giver const*> near, anywhere;
+    std::vector<Giver const*> closeBy, anywhere;
     uint8 team = TeamOf(bot);
     for (uint32 index : GiversByLevel[level])
     {
@@ -1558,11 +1558,11 @@ Giver const* GiverInZone(Player& bot, uint32 level, RandomPlayerbotNearby::Targe
             continue;
         float human = RandomPlayerbotNearby::NearestHuman(zone, giver.Pos.Map, giver.Pos.X, giver.Pos.Y);
         if (RandomPlayerbotNearbyPolicy::SpotFits(human))
-            near.push_back(&giver);
+            closeBy.push_back(&giver);
         else if (RandomPlayerbotNearbyPolicy::SpotAcceptable(human))
             anywhere.push_back(&giver);
     }
-    for (std::vector<Giver const*>* list : { &near, &anywhere })
+    for (std::vector<Giver const*>* list : { &closeBy, &anywhere })
     {
         for (std::size_t i = list->size(); i > 1; --i)
             std::swap((*list)[i - 1], (*list)[urand(0, uint32(i - 1))]);
