@@ -49,6 +49,8 @@
 #include "Random/RandomPlayerbotGrindTarget.h"
 #include "Random/RandomPlayerbotLevels.h"
 #include "Random/RandomPlayerbotProgression.h"
+#include "Random/RandomPlayerbotNearby.h"
+#include "Random/RandomPlayerbotNearbyPolicy.h"
 #include "WorldPacket.h"
 #include "../Ai/Base/PlayerbotItemUsage.h"
 #include "WarriorAiObjectContext.h"
@@ -1078,9 +1080,28 @@ void PlayerbotSessionBehavior::UpdateServerOriginParty()
 
     if (Group* group = _player->GetGroup())
     {
-        if (!_serverOriginPartyControllerGuidLow.load() && group->isLFGGroup() &&
-            RandomPlayerbotMgr::IsRandomAccount(_session.GetAccountId()))
-            AdoptDungeonGroupHuman(*group);
+        if (group->isLFGGroup() && RandomPlayerbotMgr::IsRandomAccount(_session.GetAccountId()))
+        {
+            uint32 controllerGuidLow = _serverOriginPartyControllerGuidLow.load();
+            if (!controllerGuidLow)
+                AdoptDungeonGroupHuman(*group);
+            else if (!_serverOriginFollowTargetGuidLow.load() && !_serverOriginMovementRequest.load() &&
+                _player->IsAlive() && !_player->IsInCombat() && !_player->IsBeingTeleported() && !_ai.IsStaying() &&
+                !_serverOriginAttacking.load())
+            {
+                // Back on its feet after a death (resurrected, or in again at the entrance after running back):
+                // the bot goes to its human however far away, once the human is alive in the same dungeon.
+                Player* human = _player->GetMap()->GetPlayer(ObjectGuid::Create<HighGuid::Player>(controllerGuidLow));
+                if (human && human->IsAlive() && !human->IsBeingTeleported())
+                {
+                    _serverOriginRecoveryOwnerGuidLow = 0;
+                    RequestServerOriginFollow(controllerGuidLow);
+                    _serverOriginPartyControllerGuidLow.store(controllerGuidLow);
+                    TC_LOG_INFO("module.playerbots", "PB-LFG: %s back with %s after a death", _player->GetName().c_str(),
+                        human->GetName().c_str());
+                }
+            }
+        }
         return;
     }
 
@@ -1154,8 +1175,8 @@ void PlayerbotSessionBehavior::AdoptDungeonGroupHuman(Group& group)
 void PlayerbotSessionBehavior::UpdateServerOriginResurrection()
 {
     Player* bot = _ai.GetBot();
-    if (!bot || bot->IsAlive() || !bot->IsResurrectRequested() ||
-        !PlayerbotModuleEnginePriestHealEnabled())
+    // Any bot accepts a resurrection from its party, whatever the priest healing setting.
+    if (!bot || bot->IsAlive() || !bot->IsResurrectRequested())
         return;
 
     Group* group = bot->GetGroup();
@@ -1990,13 +2011,51 @@ void PlayerbotSessionBehavior::UpdateRandomProgression()
         _soloHomeReset = true;
         return;
     }
+    // Sent to a zone where a human plays: brought to its level and placed near the humans, out of sight.
+    RandomPlayerbotNearby::Target nearby;
+    if (RandomPlayerbotNearby::TakeMove(bot->GetGUID(), nearby))
+    {
+        if (_questState.Journeying() || _questState.Visiting() || _questState.Voyaging() || bot->GetGroup() ||
+            !_soloActive.load())
+        {
+            RandomPlayerbotNearby::Decline(bot->GetGUID());
+            return;
+        }
+        if (!RandomPlayerbotNearbyPolicy::GoesAsIs(level, nearby.Level) && level < nearby.Level)
+        {
+            RandomPlayerbotProgression::Initialize(*bot, nearby.Level);
+            RandomPlayerbotNearby::NoteLift();
+            _progressLevel = bot->getLevel();
+            level = _progressLevel;
+        }
+        if (RandomPlayerbotProgression::Relocate(*bot, &_questState, &nearby))
+        {
+            _progressFarTeleport = bot->IsBeingTeleportedFar();
+            _soloHomeReset = true;
+        }
+        else
+            RandomPlayerbotNearby::Decline(bot->GetGUID());
+        return;
+    }
+
     // A bot in its capital stays until it sets out again; one on a voyage until it arrives.
     if (_questState.Journeying() || _questState.Visiting() || _questState.Voyaging())
         return;
 
+    // Bots tied to a human's zone keep to it: new quest givers there, back there after the capital.
+    bool tied = RandomPlayerbotNearby::TiedTarget(bot->GetGUID(), nearby);
+    // Quests may lead a little past the zone border; only a bot far from its humans is brought back.
+    float humanDistance = tied ? RandomPlayerbotNearby::NearestHuman(nearby, bot->GetMapId(), bot->GetPositionX(),
+        bot->GetPositionY()) : -1.0f;
+    bool inTiedZone = tied && ((bot->GetMapId() == nearby.Map && bot->GetZoneId() == nearby.Zone) ||
+        (humanDistance >= 0.0f && humanDistance < RandomPlayerbotNearbyPolicy::JourneyRange));
+
     // A questing bot with nothing left around it moves on to another quest giver.
     if (_questState.WantsRelocation.exchange(false) && _soloActive.load() && !bot->GetGroup() &&
-        level > RandomPlayerbotLevels::StartZoneLevel && RandomPlayerbotQuests::RelocateToGiver(*bot, &_questState))
+        level > RandomPlayerbotLevels::StartZoneLevel &&
+        (tied ? RandomPlayerbotQuests::RelocateToGiver(*bot, &_questState, &nearby) ||
+            (!inTiedZone && RandomPlayerbotProgression::Relocate(*bot, &_questState, &nearby)) :
+            RandomPlayerbotQuests::RelocateToGiver(*bot, &_questState)))
     {
         _progressFarTeleport = bot->IsBeingTeleportedFar();
         _soloHomeReset = true;
@@ -2004,13 +2063,13 @@ void PlayerbotSessionBehavior::UpdateRandomProgression()
     }
 
     // Only ungrouped grinders move; start-zone levels stay where they were created.
-    if (!_soloActive.load() || bot->GetGroup() || level <= RandomPlayerbotLevels::StartZoneLevel ||
-        RandomPlayerbotProgression::InFittingZone(*bot))
+    if (!_soloActive.load() || bot->GetGroup() || inTiedZone ||
+        (!tied && (level <= RandomPlayerbotLevels::StartZoneLevel || RandomPlayerbotProgression::InFittingZone(*bot))))
         return;
     if (_progressRelocateMs && getMSTimeDiff(_progressRelocateMs, now) < 60000)
         return;
     _progressRelocateMs = now ? now : 1;
-    if (RandomPlayerbotProgression::Relocate(*bot, &_questState))
+    if (RandomPlayerbotProgression::Relocate(*bot, &_questState, tied ? &nearby : nullptr))
     {
         _progressFarTeleport = bot->IsBeingTeleportedFar();
         _soloHomeReset = true;

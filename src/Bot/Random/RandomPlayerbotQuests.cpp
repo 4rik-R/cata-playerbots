@@ -5,6 +5,7 @@
  * d750b4b. See AUTHORS.md and PORTING.md. Released under GNU GPL v2 or any later version.
  */
 #include "RandomPlayerbotQuests.h"
+#include "RandomPlayerbotNearbyPolicy.h"
 #include "RandomPlayerbotCrossings.h"
 #include "RandomPlayerbotGrind.h"
 #include "RandomPlayerbotGrindTarget.h"
@@ -1542,7 +1543,39 @@ bool RandomPlayerbotQuests::Update(WorldSession& session, Player& bot, BotState&
     return travelling;
 }
 
-bool RandomPlayerbotQuests::RelocateToGiver(Player& bot, BotState* state)
+namespace
+{
+// A giver in the tied zone: near the humans but out of their sight when one fits, else anywhere in the zone.
+Giver const* GiverInZone(Player& bot, uint32 level, RandomPlayerbotNearby::Target const& zone)
+{
+    std::vector<Giver const*> closeBy, anywhere;
+    uint8 team = TeamOf(bot);
+    for (uint32 index : GiversByLevel[level])
+    {
+        Giver const& giver = Givers[index];
+        if (giver.Pos.Map != zone.Map || giver.Pos.Zone != zone.Zone || !(giver.Teams & team) ||
+            (giver.Pos.Map == bot.GetMapId() && bot.GetExactDist2d(giver.Pos.X, giver.Pos.Y) < GiverRange))
+            continue;
+        float human = RandomPlayerbotNearby::NearestHuman(zone, giver.Pos.Map, giver.Pos.X, giver.Pos.Y);
+        if (RandomPlayerbotNearbyPolicy::SpotFits(human))
+            closeBy.push_back(&giver);
+        else if (RandomPlayerbotNearbyPolicy::SpotAcceptable(human))
+            anywhere.push_back(&giver);
+    }
+    for (std::vector<Giver const*>* list : { &closeBy, &anywhere })
+    {
+        for (std::size_t i = list->size(); i > 1; --i)
+            std::swap((*list)[i - 1], (*list)[urand(0, uint32(i - 1))]);
+        for (Giver const* giver : *list)
+            for (uint32 id : giver->Quests)
+                if (Quest const* quest = sObjectMgr->GetQuestTemplate(id); quest && WouldTake(bot, nullptr, *quest))
+                    return giver;
+    }
+    return nullptr;
+}
+}
+
+bool RandomPlayerbotQuests::RelocateToGiver(Player& bot, BotState* state, RandomPlayerbotNearby::Target const* zone)
 {
     if (!Ready())
         return false;
@@ -1551,7 +1584,9 @@ bool RandomPlayerbotQuests::RelocateToGiver(Player& bot, BotState* state)
     std::vector<uint32> const& bucket = GiversByLevel[level];
     Giver const* best = nullptr;
     uint32 found = 0;
-    for (uint32 attempt = 0; attempt < MaxGiverAttempts && !bucket.empty() && found < HubCandidates; ++attempt)
+    if (zone)
+        best = GiverInZone(bot, level, *zone);
+    for (uint32 attempt = 0; !zone && attempt < MaxGiverAttempts && !bucket.empty() && found < HubCandidates; ++attempt)
     {
         Giver const& giver = Givers[bucket[urand(0, uint32(bucket.size()) - 1)]];
         if (!(giver.Teams & team) || (giver.Pos.Map == bot.GetMapId() &&
@@ -1573,8 +1608,11 @@ bool RandomPlayerbotQuests::RelocateToGiver(Player& bot, BotState* state)
     // A few steps in front of the giver, facing it.
     float x = best->Pos.X + 4.0f * std::cos(best->Pos.O), y = best->Pos.Y + 4.0f * std::sin(best->Pos.O);
     Position goal(x, y, best->Pos.Z, best->Pos.O + float(M_PI));
-    if (state && (PlanJourney(bot, *state, best->Pos.Map, goal) ||
-        RandomPlayerbotCrossings::PlanVoyage(bot, *state, best->Pos.Map, goal)))
+    // Bots sent to a human's zone from afar appear there, as a player who just logged in would.
+    bool mayTravel = !zone || (best->Pos.Map == bot.GetMapId() &&
+        bot.GetExactDist2d(x, y) < RandomPlayerbotNearbyPolicy::JourneyRange);
+    if (state && mayTravel && (PlanJourney(bot, *state, best->Pos.Map, goal) ||
+        (!zone && RandomPlayerbotCrossings::PlanVoyage(bot, *state, best->Pos.Map, goal))))
         return true;
     if (!bot.TeleportTo(best->Pos.Map, x, y, best->Pos.Z + 0.5f, best->Pos.O + float(M_PI)))
         return false;
