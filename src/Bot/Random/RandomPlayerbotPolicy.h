@@ -27,6 +27,7 @@ struct RandomPlayerbotSettings
     uint32_t LoginPerInterval = 10;
     uint32_t IntervalMs = 20000;
     uint32_t AllianceRatio = 50; // percent
+    uint32_t ClassMask = 0;      // bit (class - 1); 0 means every class in RandomPlayerbotClasses
 };
 
 // Uppercase Latin letters and digits only, so the generated names survive native normalization.
@@ -72,10 +73,54 @@ inline uint32_t RandomPlayerbotLoginBudget(uint32_t online, uint32_t loading, ui
     return std::min({target - active, perInterval, ready});
 }
 
-// Playable races without phased starting areas (Worgen 22 and Goblin 9 come later).
-constexpr std::array<uint8_t, 5> RandomPlayerbotAllianceRaces = {1, 3, 4, 7, 11};
-constexpr std::array<uint8_t, 5> RandomPlayerbotHordeRaces = {2, 5, 6, 8, 10};
-constexpr std::array<uint8_t, 3> RandomPlayerbotClasses = {1, 8, 5}; // Warrior, Mage, Priest
+// Every playable race. Worgen (22) and Goblins (9) start in phased areas and are
+// moved to their capital on first login, like death knights from Acherus.
+constexpr std::array<uint8_t, 6> RandomPlayerbotAllianceRaces = {1, 3, 4, 7, 11, 22};
+constexpr std::array<uint8_t, 6> RandomPlayerbotHordeRaces = {2, 5, 6, 8, 10, 9};
+// Classes with a combat AI: Warrior, Mage, Priest, Rogue, Hunter, Warlock, Paladin, Shaman, Druid, Death Knight.
+constexpr std::array<uint8_t, 10> RandomPlayerbotClasses = {1, 8, 5, 4, 3, 9, 2, 7, 11, 6};
+constexpr uint8_t RandomPlayerbotDeathKnight = 6;
+
+// "4, 3,9" -> class mask. Unknown or unsupported ids are skipped; empty means all.
+inline uint32_t ParseRandomPlayerbotClasses(std::string const& text)
+{
+    uint32_t mask = 0, value = 0;
+    bool digits = false;
+    auto flush = [&]()
+    {
+        if (digits && std::find(RandomPlayerbotClasses.begin(), RandomPlayerbotClasses.end(), value) !=
+            RandomPlayerbotClasses.end())
+            mask |= 1u << (value - 1);
+        value = 0;
+        digits = false;
+    };
+    for (char c : text)
+    {
+        if (c >= '0' && c <= '9')
+        {
+            value = std::min<uint32_t>(value * 10 + uint32_t(c - '0'), 100);
+            digits = true;
+        }
+        else
+            flush();
+    }
+    flush();
+    return mask;
+}
+
+inline bool RandomPlayerbotClassEnabled(uint32_t classMask, uint8_t classId)
+{
+    return !classMask || (classMask & (1u << (classId - 1)));
+}
+
+// The class mask with one class removed; an empty mask stands for every class.
+inline uint32_t RandomPlayerbotClassesWithout(uint32_t classMask, uint8_t classId)
+{
+    if (!classMask)
+        for (uint8_t id : RandomPlayerbotClasses)
+            classMask |= 1u << (id - 1);
+    return classMask & ~(1u << (classId - 1));
+}
 
 struct RandomPlayerbotProfile
 {
@@ -87,12 +132,22 @@ struct RandomPlayerbotProfile
 // Roll returns a uniformly distributed value in [0, bound). The caller filters
 // pairs without native creation data and retries with fresh rolls.
 template<class Roll>
-RandomPlayerbotProfile RollRandomPlayerbotProfile(uint32_t allianceRatio, Roll roll)
+RandomPlayerbotProfile RollRandomPlayerbotProfile(uint32_t allianceRatio, Roll roll, uint32_t classMask = 0)
 {
     bool alliance = roll(100u) < allianceRatio;
     uint8_t race = alliance ? RandomPlayerbotAllianceRaces[roll(uint32_t(RandomPlayerbotAllianceRaces.size()))] :
         RandomPlayerbotHordeRaces[roll(uint32_t(RandomPlayerbotHordeRaces.size()))];
-    uint8_t classId = RandomPlayerbotClasses[roll(uint32_t(RandomPlayerbotClasses.size()))];
+    std::array<uint8_t, RandomPlayerbotClasses.size()> enabled{};
+    uint32_t count = 0;
+    for (uint8_t classId : RandomPlayerbotClasses)
+        if (RandomPlayerbotClassEnabled(classMask, classId))
+            enabled[count++] = classId;
+    if (!count)
+    {
+        enabled = RandomPlayerbotClasses;
+        count = uint32_t(enabled.size());
+    }
+    uint8_t classId = enabled[roll(count)];
     return {race, classId, uint8_t(roll(2u))};
 }
 

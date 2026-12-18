@@ -5,17 +5,25 @@
  * See AUTHORS.md and PORTING.md. Released under GNU GPL v2 or any later version.
  */
 #include "RandomPlayerbotProgression.h"
+#include "RandomPlayerbotNearby.h"
+#include "RandomPlayerbotNearbyPolicy.h"
+#include "../../Ai/Class/Rotation/PlayerbotClassRotation.h"
 #include "RandomPlayerbotLevels.h"
+#include "RandomPlayerbotQuests.h"
 #include "../../Ai/Base/PlayerbotRestItem.h"
 #include "Bag.h"
 #include "CreatureData.h"
 #include "DatabaseEnv.h"
 #include "DBCStores.h"
 #include "Item.h"
+#include "LFG.h"
 #include "ItemEnchantmentMgr.h"
 #include "Log.h"
 #include "ObjectMgr.h"
 #include "PhasingHandler.h"
+#include "Map.h"
+#include "Pet.h"
+#include "QuestDef.h"
 #include "Player.h"
 #include "Random.h"
 #include "SpellInfo.h"
@@ -23,6 +31,7 @@
 #include "TerrainMgr.h"
 #include "Timer.h"
 #include <algorithm>
+#include <cmath>
 #include <map>
 #include <set>
 #include <unordered_map>
@@ -44,7 +53,30 @@ constexpr uint32 BlueGearMaxItemLevel = 346; // heroic Cataclysm dungeon level
 constexpr uint32 ApprenticeRiding = 33388;
 constexpr uint32 AllianceMount = 458;  // Brown Horse
 constexpr uint32 HordeMount = 580;     // Timber Wolf
+constexpr uint32 CallPetSpell = 883;
+constexpr uint32 RevivePetSpell = 982;
+constexpr uint32 TameBeast = 1515;
+// Plain beasts every hunter can tame: Young Wolf, Prairie Wolf, Dire Mottled Boar, Ice Claw Bear,
+// Durotar Tiger, Large Crag Boar.
+constexpr uint32 StarterBeasts[] = { 299, 2958, 3099, 1196, 3121, 1126 };
 constexpr uint32 RandomSuffixTries = 12;
+// Runeforging is taught by an Acherus quest; the bot's weapon gets this rune directly.
+constexpr uint32 RuneOfTheFallenCrusader = 53344;
+// Maps of the phased start areas: Acherus, Kezan and the Lost Isles, Gilneas.
+constexpr uint32 PhasedStartMaps[] = { 609, 648, 654 };
+// The core lets nobody but a GM leave them before Death Gate is known or the last quest of the area is done.
+constexpr uint32 DeathGate = 50977;
+// Quest sorts of the start chains: death knight class quests (Acherus), Kezan, the Lost Isles, Gilneas, Gilneas City.
+constexpr int32 DeathKnightQuests = -372;
+constexpr int32 GoblinStartZones[] = { 4737, 4720 };
+constexpr int32 WorgenStartZones[] = { 4714, 4755 };
+// Capital entrances (game_tele Stormwind and Orgrimmar) where these bots are bound.
+struct Capital { uint32 Map; float X, Y, Z, O; };
+constexpr Capital Stormwind = { 0, -8833.07f, 622.778f, 93.9317f, 0.6771f };
+constexpr Capital Orgrimmar = { 1, 1569.97f, -4397.41f, 16.0472f, 0.543025f };
+// Their zones, and the areas (Trade District, Valley of Strength) the entrances lie in.
+constexpr uint32 StormwindZone = 1519, StormwindArea = 5148;
+constexpr uint32 OrgrimmarZone = 1637, OrgrimmarArea = 5170;
 
 struct Spawn
 {
@@ -61,7 +93,8 @@ struct Supply { uint32 RequiredLevel; uint32 Entry; };
 std::vector<Supply> Foods, Drinks;
 uint32 BagEntry = 0;
 
-enum class Role { Melee, Tank, Caster, Healer };
+// Agile: leather and mail damage dealers that live on agility (rogue, hunter).
+enum class Role { Melee, Tank, Caster, Healer, Agile };
 
 uint8 TeamOf(Player const& bot) { return bot.GetTeamId() == TEAM_ALLIANCE ? Alliance : Horde; }
 
@@ -71,7 +104,8 @@ uint32 Hash(uint32 value)
     return value ^ (value >> 16);
 }
 
-// Stable spec per character: warriors and mages pick any tree, priests heal.
+// Stable spec per character: most classes pick any tree, priests heal.
+// Hybrids (paladin, shaman, druid) heal in one tree of three.
 uint8 TalentTab(Player const& bot)
 {
     uint32 roll = Hash(bot.GetGUID().GetCounter() + 7);
@@ -89,6 +123,14 @@ Role RoleOf(Player const& bot)
     {
         case CLASS_WARRIOR: return tab == 2 ? Role::Tank : Role::Melee;
         case CLASS_PRIEST: return Role::Healer;
+        // Blood tanks with a two-hander: death knights cannot wear a shield.
+        case CLASS_DEATH_KNIGHT: return tab == 0 ? Role::Tank : Role::Melee;
+        // Tab order is the talent tree order of TalentTab.dbc.
+        case CLASS_PALADIN: return tab == 0 ? Role::Healer : tab == 1 ? Role::Tank : Role::Melee;
+        case CLASS_SHAMAN: return tab == 0 ? Role::Caster : tab == 1 ? Role::Agile : Role::Healer;
+        case CLASS_DRUID: return tab == 0 ? Role::Caster : tab == 1 ? Role::Agile : Role::Healer;
+        case CLASS_ROGUE:
+        case CLASS_HUNTER: return Role::Agile;
         default: return Role::Caster;
     }
 }
@@ -96,16 +138,17 @@ Role RoleOf(Player const& bot)
 float StatWeight(Role role, uint32 stat)
 {
     bool caster = role == Role::Caster || role == Role::Healer;
+    bool agile = role == Role::Agile;
     switch (stat)
     {
         case ITEM_MOD_STAMINA: return role == Role::Tank ? 3.0f : 1.0f;
-        case ITEM_MOD_STRENGTH: return caster ? -10.0f : 3.0f;
-        case ITEM_MOD_AGILITY: return caster ? -10.0f : (role == Role::Tank ? 0.5f : -10.0f);
+        case ITEM_MOD_STRENGTH: return caster || agile ? -10.0f : 3.0f;
+        case ITEM_MOD_AGILITY: return agile ? 3.0f : caster ? -10.0f : (role == Role::Tank ? 0.5f : -10.0f);
         case ITEM_MOD_INTELLECT: return caster ? 3.0f : -10.0f;
         case ITEM_MOD_SPIRIT: return role == Role::Healer ? 2.0f : (caster ? 1.0f : -10.0f);
         case ITEM_MOD_SPELL_POWER: return caster ? 2.5f : -10.0f;
         case ITEM_MOD_DODGE_RATING:
-        case ITEM_MOD_PARRY_RATING: return role == Role::Tank ? 1.5f : (caster ? -10.0f : 0.2f);
+        case ITEM_MOD_PARRY_RATING: return role == Role::Tank ? 1.5f : (caster ? -10.0f : agile ? 0.0f : 0.2f);
         case ITEM_MOD_ATTACK_POWER:
         case ITEM_MOD_EXPERTISE_RATING: return caster ? -10.0f : 1.0f;
         case ITEM_MOD_HIT_RATING:
@@ -406,6 +449,19 @@ uint32 ArmorSubclass(Player const& bot)
     }
 }
 
+// Two-handed weapon types each melee class can train.
+std::set<uint32> TwoHanders(uint8 playerClass)
+{
+    switch (playerClass)
+    {
+        case CLASS_SHAMAN: return { ITEM_SUBCLASS_WEAPON_AXE2, ITEM_SUBCLASS_WEAPON_MACE2, ITEM_SUBCLASS_WEAPON_STAFF };
+        case CLASS_DRUID: return { ITEM_SUBCLASS_WEAPON_STAFF, ITEM_SUBCLASS_WEAPON_POLEARM, ITEM_SUBCLASS_WEAPON_MACE2 };
+        default:
+            return { ITEM_SUBCLASS_WEAPON_AXE2, ITEM_SUBCLASS_WEAPON_MACE2, ITEM_SUBCLASS_WEAPON_SWORD2,
+                ITEM_SUBCLASS_WEAPON_POLEARM };
+    }
+}
+
 std::vector<SlotRule> SlotRules(Player const& bot, Role role)
 {
     std::vector<SlotRule> rules = {
@@ -422,19 +478,44 @@ std::vector<SlotRule> SlotRules(Player const& bot, Role role)
         { EQUIPMENT_SLOT_FINGER2, { INVTYPE_FINGER }, { ITEM_SUBCLASS_ARMOR_MISCELLANEOUS } },
         { EQUIPMENT_SLOT_BACK, { INVTYPE_CLOAK }, { ITEM_SUBCLASS_ARMOR_CLOTH } },
     };
-    if (role == Role::Tank)
+    if (role == Role::Tank && bot.getClass() != CLASS_DEATH_KNIGHT)
     {
         rules.push_back({ EQUIPMENT_SLOT_MAINHAND, { INVTYPE_WEAPON, INVTYPE_WEAPONMAINHAND },
             { ITEM_SUBCLASS_WEAPON_AXE, ITEM_SUBCLASS_WEAPON_MACE, ITEM_SUBCLASS_WEAPON_SWORD } });
         rules.push_back({ EQUIPMENT_SLOT_OFFHAND, { INVTYPE_SHIELD }, { ITEM_SUBCLASS_ARMOR_SHIELD } });
     }
-    else if (role == Role::Melee)
-        rules.push_back({ EQUIPMENT_SLOT_MAINHAND, { INVTYPE_2HWEAPON },
-            { ITEM_SUBCLASS_WEAPON_AXE2, ITEM_SUBCLASS_WEAPON_MACE2, ITEM_SUBCLASS_WEAPON_SWORD2, ITEM_SUBCLASS_WEAPON_POLEARM } });
+    else if (bot.getClass() == CLASS_ROGUE)
+    {
+        // Two one-handers; the off hand only fits once Dual Wield is trained at 10.
+        std::set<uint32> oneHanders = { ITEM_SUBCLASS_WEAPON_DAGGER, ITEM_SUBCLASS_WEAPON_SWORD,
+            ITEM_SUBCLASS_WEAPON_MACE, ITEM_SUBCLASS_WEAPON_AXE, ITEM_SUBCLASS_WEAPON_FIST_WEAPON };
+        rules.push_back({ EQUIPMENT_SLOT_MAINHAND, { INVTYPE_WEAPON, INVTYPE_WEAPONMAINHAND }, oneHanders });
+        rules.push_back({ EQUIPMENT_SLOT_OFFHAND, { INVTYPE_WEAPON, INVTYPE_WEAPONOFFHAND }, oneHanders });
+    }
+    else if ((role == Role::Healer || role == Role::Caster) &&
+        (bot.getClass() == CLASS_PALADIN || bot.getClass() == CLASS_SHAMAN))
+    {
+        // Holy paladins and caster shamans: one-hander and shield.
+        std::set<uint32> oneHanders = { ITEM_SUBCLASS_WEAPON_MACE, ITEM_SUBCLASS_WEAPON_AXE };
+        if (bot.getClass() == CLASS_PALADIN)
+            oneHanders.insert(ITEM_SUBCLASS_WEAPON_SWORD);
+        else
+        {
+            oneHanders.insert(ITEM_SUBCLASS_WEAPON_DAGGER);
+            oneHanders.insert(ITEM_SUBCLASS_WEAPON_FIST_WEAPON);
+        }
+        rules.push_back({ EQUIPMENT_SLOT_MAINHAND, { INVTYPE_WEAPON, INVTYPE_WEAPONMAINHAND }, oneHanders });
+        rules.push_back({ EQUIPMENT_SLOT_OFFHAND, { INVTYPE_SHIELD }, { ITEM_SUBCLASS_ARMOR_SHIELD } });
+    }
+    else if (role == Role::Melee || role == Role::Agile || role == Role::Tank)
+        rules.push_back({ EQUIPMENT_SLOT_MAINHAND, { INVTYPE_2HWEAPON }, TwoHanders(bot.getClass()) });
     else
         rules.push_back({ EQUIPMENT_SLOT_MAINHAND, { INVTYPE_2HWEAPON }, { ITEM_SUBCLASS_WEAPON_STAFF } });
     if (bot.getClass() == CLASS_MAGE || bot.getClass() == CLASS_PRIEST || bot.getClass() == CLASS_WARLOCK)
         rules.push_back({ EQUIPMENT_SLOT_RANGED, { INVTYPE_RANGEDRIGHT }, { ITEM_SUBCLASS_WEAPON_WAND } });
+    else if (bot.getClass() == CLASS_HUNTER)
+        rules.push_back({ EQUIPMENT_SLOT_RANGED, { INVTYPE_RANGED, INVTYPE_RANGEDRIGHT },
+            { ITEM_SUBCLASS_WEAPON_BOW, ITEM_SUBCLASS_WEAPON_GUN, ITEM_SUBCLASS_WEAPON_CROSSBOW } });
     else if (bot.getClass() == CLASS_WARRIOR || bot.getClass() == CLASS_ROGUE)
         rules.push_back({ EQUIPMENT_SLOT_RANGED, { INVTYPE_THROWN, INVTYPE_RANGED, INVTYPE_RANGEDRIGHT },
             { ITEM_SUBCLASS_WEAPON_THROWN, ITEM_SUBCLASS_WEAPON_BOW, ITEM_SUBCLASS_WEAPON_GUN, ITEM_SUBCLASS_WEAPON_CROSSBOW } });
@@ -491,6 +572,31 @@ bool EquipFresh(Player& bot, uint8 slot, ItemTemplate const& proto, Role role)
     return bot.EquipItem(dest, item, true) != nullptr;
 }
 
+// The enchantment Rune of the Fallen Crusader puts on a weapon, from its spell data.
+uint32 FallenCrusaderEnchantment()
+{
+    SpellInfo const* spell = sSpellMgr->GetSpellInfo(RuneOfTheFallenCrusader);
+    if (!spell)
+        return 0;
+    for (SpellEffectInfo const& effect : spell->Effects)
+        if (effect.Effect == SPELL_EFFECT_ENCHANT_ITEM && effect.MiscValue > 0)
+            return uint32(effect.MiscValue);
+    return 0;
+}
+
+void ApplyWeaponRune(Player& bot)
+{
+    if (bot.getClass() != CLASS_DEATH_KNIGHT)
+        return;
+    Item* weapon = bot.GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_MAINHAND);
+    uint32 enchantment = FallenCrusaderEnchantment();
+    if (!weapon || !enchantment || weapon->GetEnchantmentId(PERM_ENCHANTMENT_SLOT) == enchantment)
+        return;
+    bot.ApplyEnchantment(weapon, PERM_ENCHANTMENT_SLOT, false);
+    weapon->SetEnchantment(PERM_ENCHANTMENT_SLOT, enchantment, 0, 0, bot.GetGUID());
+    bot.ApplyEnchantment(weapon, PERM_ENCHANTMENT_SLOT, true);
+}
+
 void EquipForLevel(Player& bot)
 {
     Role role = RoleOf(bot);
@@ -511,6 +617,7 @@ void EquipForLevel(Player& bot)
         else
             ++missing;
     }
+    ApplyWeaponRune(bot);
     TC_LOG_DEBUG("module.playerbots", "PB-RANDOM: %s level %u equipped %u slots, %u without a fitting item",
         bot.GetName().c_str(), bot.getLevel(), equipped, missing);
 }
@@ -579,6 +686,7 @@ void RandomPlayerbotProgression::BuildIndexes()
     BuildGearIndex();
     BuildSupplyIndex();
     BuildTrainerIndex();
+    PlayerbotClassRotation::ValidateSpells();
     IndexesReady = true;
     size_t gear = 0;
     for (auto const& [type, list] : GearByInventoryType)
@@ -604,6 +712,7 @@ void RandomPlayerbotProgression::Initialize(Player& bot, uint32_t level)
     EquipForLevel(bot);
     LearnRiding(bot);
     Restock(bot);
+    CompleteStartChain(bot);
     if (bot.GetMoney() < StartingMoney(level))
         bot.ModifyMoney(int64(StartingMoney(level) - bot.GetMoney()));
     bot.SetFullHealth();
@@ -629,15 +738,21 @@ bool RandomPlayerbotProgression::InFittingZone(Player& bot)
     return ZoneFits(bot.GetZoneId(), bot.getLevel(), TeamOf(bot));
 }
 
-bool RandomPlayerbotProgression::Relocate(Player& bot)
+bool RandomPlayerbotProgression::Relocate(Player& bot, RandomPlayerbotQuests::BotState* journey,
+    RandomPlayerbotNearby::Target const* target)
 {
     if (!IndexesReady || SpawnsByLevel.empty())
         return false;
+    // Questing bots start next to a quest giver of a fitting zone.
+    if (RandomPlayerbotQuests::Enabled() && RandomPlayerbotQuests::RelocateToGiver(bot, journey, target))
+        return true;
     uint8 team = TeamOf(bot);
     FactionTemplateEntry const* own = sFactionTemplateStore.LookupEntry(team == Alliance ? AllianceFactionTemplate : HordeFactionTemplate);
     uint32 level = bot.getLevel();
     uint32 low = MobLevelLow(level), high = std::min<uint32>(MobLevelHigh(level), uint32(SpawnsByLevel.size()) - 1);
-    for (uint32 attempt = 0; attempt < MaxRelocationAttempts; ++attempt)
+    // A tied zone has few fitting spawns among all of the level's: look longer, close to its humans first.
+    uint32 attempts = target ? MaxRelocationAttempts * 50 : MaxRelocationAttempts;
+    for (uint32 attempt = 0; attempt < attempts; ++attempt)
     {
         auto const& bucket = SpawnsByLevel[urand(low, high)];
         if (bucket.empty())
@@ -645,9 +760,18 @@ bool RandomPlayerbotProgression::Relocate(Player& bot)
         Spawn const& spawn = Spawns[bucket[urand(0, uint32(bucket.size()) - 1)]];
         if (!(spawn.Teams & team))
             continue;
+        if (target)
+        {
+            if (spawn.Map != target->Map)
+                continue;
+            float human = RandomPlayerbotNearby::NearestHuman(*target, spawn.Map, spawn.X, spawn.Y);
+            if (attempt < attempts / 2 ? !RandomPlayerbotNearbyPolicy::SpotFits(human) :
+                !RandomPlayerbotNearbyPolicy::SpotAcceptable(human))
+                continue;
+        }
         uint32 zoneId = 0, areaId = 0;
         sTerrainMgr.GetZoneAndAreaId(PhasingHandler::GetEmptyPhaseShift(), zoneId, areaId, spawn.Map, spawn.X, spawn.Y, spawn.Z);
-        if (!ZoneFits(zoneId, level, team))
+        if (!ZoneFits(zoneId, level, team) || (target && zoneId != target->Zone))
             continue;
         // Skip subzones that belong to the other faction only (their towns and outposts).
         if (AreaTableEntry const* area = sAreaTableStore.LookupEntry(areaId); area && own &&
@@ -663,4 +787,164 @@ bool RandomPlayerbotProgression::Relocate(Player& bot)
     }
     TC_LOG_DEBUG("module.playerbots", "PB-RANDOM: %s level %u found no grind spot", bot.GetName().c_str(), level);
     return false;
+}
+
+bool RandomPlayerbotProgression::EnsureHunterPet(Player& bot)
+{
+    if (bot.getClass() != CLASS_HUNTER || !bot.HasSpell(CallPetSpell) || !bot.GetPetGUID().IsEmpty() ||
+        !bot.IsInWorld())
+        return false;
+    // Call Pet only reaches the first slot.
+    if (bot.GetPlayerPetDataBySlot(PET_SLOT_FIRST_ACTIVE_SLOT))
+        return false;
+    std::vector<uint32> beasts;
+    for (uint32 entry : StarterBeasts)
+        if (CreatureTemplate const* info = sObjectMgr->GetCreatureTemplate(entry); info && info->IsTameable(false))
+            beasts.push_back(entry);
+    if (beasts.empty())
+        return false;
+    // As Spell::EffectTameCreature, without a creature to despawn.
+    Pet* pet = bot.CreateTamedPetFrom(beasts[urand(0, uint32(beasts.size()) - 1)], TameBeast);
+    if (!pet)
+        return false;
+    pet->GetMap()->AddToMap(pet->ToCreature());
+    bot.SetMinion(pet, true);
+    pet->InitTalentForLevel();
+    pet->SavePetToDB(PET_SAVE_NEW_PET);
+    if (pet->GetSlot() > PET_SLOT_LAST_ACTIVE_SLOT)
+    {
+        pet->Remove(PET_SAVE_AS_DELETED);
+        return false;
+    }
+    bot.PetSpellInitialize();
+    TC_LOG_DEBUG("module.playerbots", "PB-RANDOM: hunter %s tamed a %s", bot.GetName().c_str(), pet->GetName().c_str());
+    return true;
+}
+
+void RandomPlayerbotProgression::KeepHunterPet(Player& bot)
+{
+    if (bot.getClass() != CLASS_HUNTER || !bot.IsAlive() || bot.IsInCombat() || bot.IsMounted() || bot.IsInFlight() ||
+        bot.GetTransport() || bot.IsNonMeleeSpellCast(false) || bot.IsPetNeedBeTemporaryUnsummoned())
+        return;
+    // Revive Pet needs the pet out, even as a corpse; Call Pet brings it either way.
+    if (Pet* pet = bot.GetPet())
+    {
+        if (!pet->IsAlive() && bot.HasSpell(RevivePetSpell))
+            bot.CastSpell(&bot, RevivePetSpell, true);
+        return;
+    }
+    if (bot.HasSpell(CallPetSpell) && bot.GetPlayerPetDataBySlot(PET_SLOT_FIRST_ACTIVE_SLOT))
+        bot.CastSpell(&bot, CallPetSpell, true);
+}
+
+uint32_t RandomPlayerbotProgression::MountSpell(Player const& bot)
+{
+    uint32 mount = bot.GetTeamId() == TEAM_ALLIANCE ? AllianceMount : HordeMount;
+    return bot.HasSpell(mount) && bot.HasSpell(ApprenticeRiding) ? mount : 0;
+}
+
+bool RandomPlayerbotProgression::InPhasedStart(Player const& bot)
+{
+    return std::find(std::begin(PhasedStartMaps), std::end(PhasedStartMaps), bot.GetMapId()) != std::end(PhasedStartMaps);
+}
+
+void RandomPlayerbotProgression::BindInCapital(Player& bot)
+{
+    Capital const& capital = bot.GetTeamId() == TEAM_ALLIANCE ? Stormwind : Orgrimmar;
+    if (bot.m_homebindMapId == capital.Map && std::abs(bot.m_homebindX - capital.X) < 1.0f &&
+        std::abs(bot.m_homebindY - capital.Y) < 1.0f)
+        return;
+    bot.SetHomebind(WorldLocation(capital.Map, capital.X, capital.Y, capital.Z, capital.O),
+        bot.GetTeamId() == TEAM_ALLIANCE ? StormwindArea : OrgrimmarArea);
+}
+
+uint32_t RandomPlayerbotProgression::CapitalZone(Player const& bot)
+{
+    return bot.GetTeamId() == TEAM_ALLIANCE ? StormwindZone : OrgrimmarZone;
+}
+
+void RandomPlayerbotProgression::Resupply(Player& bot)
+{
+    Restock(bot);
+}
+
+bool RandomPlayerbotProgression::MoveToCapital(Player& bot)
+{
+    Capital const& capital = bot.GetTeamId() == TEAM_ALLIANCE ? Stormwind : Orgrimmar;
+    BindInCapital(bot);
+    CompleteStartChain(bot);
+    if (!bot.TeleportTo(capital.Map, capital.X, capital.Y, capital.Z, capital.O))
+        return false;
+    TC_LOG_INFO("module.playerbots", "PB-RANDOM: %s leaves its start area for %s", bot.GetName().c_str(),
+        capital.Map == Stormwind.Map ? "Stormwind" : "Orgrimmar");
+    return true;
+}
+
+bool RandomPlayerbotProgression::SkipsStartArea(uint8_t race, uint8_t playerClass)
+{
+    return playerClass == CLASS_DEATH_KNIGHT || race == RACE_WORGEN || race == RACE_GOBLIN;
+}
+
+void RandomPlayerbotProgression::PlaceInCapital(uint32_t guidLow)
+{
+    QueryResult result = CharacterDatabase.PQuery("SELECT race, class FROM characters WHERE guid = %u", guidLow);
+    if (!result)
+        return;
+    uint8 race = (*result)[0].GetUInt8();
+    if (!SkipsStartArea(race, (*result)[1].GetUInt8()))
+        return;
+    Capital const& capital = Player::TeamForRace(race) == ALLIANCE ? Stormwind : Orgrimmar;
+    uint32 zoneId = 0, areaId = 0;
+    sTerrainMgr.GetZoneAndAreaId(PhasingHandler::GetEmptyPhaseShift(), zoneId, areaId, capital.Map, capital.X,
+        capital.Y, capital.Z);
+    CharacterDatabase.DirectPExecute("UPDATE characters SET map = %u, zone = %u, position_x = %f, position_y = %f, "
+        "position_z = %f, orientation = %f, instance_id = 0 WHERE guid = %u", capital.Map, zoneId, capital.X, capital.Y,
+        capital.Z, capital.O, guidLow);
+    CharacterDatabase.DirectPExecute("UPDATE character_homebind SET mapId = %u, zoneId = %u, posX = %f, posY = %f, "
+        "posZ = %f WHERE guid = %u", capital.Map, areaId, capital.X, capital.Y, capital.Z, guidLow);
+}
+
+void RandomPlayerbotProgression::CompleteStartChain(Player& bot)
+{
+    if (!SkipsStartArea(bot.getRace(), bot.getClass()))
+        return;
+    if (bot.getClass() == CLASS_DEATH_KNIGHT && !bot.HasSpell(DeathGate))
+        bot.LearnSpell(DeathGate, false);
+    auto chained = [&bot](int32 sort)
+    {
+        if (bot.getClass() == CLASS_DEATH_KNIGHT && sort == DeathKnightQuests)
+            return true;
+        if (bot.getRace() == RACE_GOBLIN)
+            return std::find(std::begin(GoblinStartZones), std::end(GoblinStartZones), sort) != std::end(GoblinStartZones);
+        if (bot.getRace() == RACE_WORGEN)
+            return std::find(std::begin(WorgenStartZones), std::end(WorgenStartZones), sort) != std::end(WorgenStartZones);
+        return false;
+    };
+    for (auto const& [id, quest] : sObjectMgr->GetQuestTemplates())
+    {
+        if (!chained(quest.GetZoneOrSort()) || bot.GetQuestStatus(id) == QUEST_STATUS_REWARDED ||
+            (quest.GetAllowableRaces() && !(quest.GetAllowableRaces() & bot.getRaceMask())) ||
+            (quest.GetAllowableClasses() && !(quest.GetAllowableClasses() & bot.getClassMask())))
+            continue;
+        uint16 slot = bot.FindQuestSlot(id);
+        if (slot < MAX_QUEST_LOG_SIZE)
+            bot.SetQuestSlot(slot, 0);
+        if (bot.GetQuestStatus(id) != QUEST_STATUS_NONE)
+            bot.RemoveActiveQuest(id, false);
+        bot.SetRewardedQuest(id);
+    }
+}
+
+uint8_t RandomPlayerbotProgression::DungeonRole(Player const& bot)
+{
+    // Half of the feral druids tank as bears; their gear stays the same agility leather.
+    if (bot.getClass() == CLASS_DRUID && TalentTab(bot) == 1 && bot.HasSpell(PlayerbotClassRotation::DruidBearForm) &&
+        PlayerbotClassRotation::FeralTank(bot.GetGUID().GetCounter()))
+        return lfg::PLAYER_ROLE_TANK;
+    switch (RoleOf(bot))
+    {
+        case Role::Tank: return lfg::PLAYER_ROLE_TANK;
+        case Role::Healer: return lfg::PLAYER_ROLE_HEALER;
+        default: return lfg::PLAYER_ROLE_DAMAGE;
+    }
 }
