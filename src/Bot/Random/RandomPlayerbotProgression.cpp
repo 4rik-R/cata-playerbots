@@ -5,6 +5,8 @@
  * See AUTHORS.md and PORTING.md. Released under GNU GPL v2 or any later version.
  */
 #include "RandomPlayerbotProgression.h"
+#include "RandomPlayerbotNearby.h"
+#include "RandomPlayerbotNearbyPolicy.h"
 #include "../../Ai/Class/Rotation/PlayerbotClassRotation.h"
 #include "RandomPlayerbotLevels.h"
 #include "RandomPlayerbotQuests.h"
@@ -14,6 +16,7 @@
 #include "DatabaseEnv.h"
 #include "DBCStores.h"
 #include "Item.h"
+#include "LFG.h"
 #include "ItemEnchantmentMgr.h"
 #include "Log.h"
 #include "ObjectMgr.h"
@@ -28,6 +31,7 @@
 #include "TerrainMgr.h"
 #include "Timer.h"
 #include <algorithm>
+#include <cmath>
 #include <map>
 #include <set>
 #include <unordered_map>
@@ -70,6 +74,9 @@ constexpr int32 WorgenStartZones[] = { 4714, 4755 };
 struct Capital { uint32 Map; float X, Y, Z, O; };
 constexpr Capital Stormwind = { 0, -8833.07f, 622.778f, 93.9317f, 0.6771f };
 constexpr Capital Orgrimmar = { 1, 1569.97f, -4397.41f, 16.0472f, 0.543025f };
+// Their zones, and the areas (Trade District, Valley of Strength) the entrances lie in.
+constexpr uint32 StormwindZone = 1519, StormwindArea = 5148;
+constexpr uint32 OrgrimmarZone = 1637, OrgrimmarArea = 5170;
 
 struct Spawn
 {
@@ -731,18 +738,21 @@ bool RandomPlayerbotProgression::InFittingZone(Player& bot)
     return ZoneFits(bot.GetZoneId(), bot.getLevel(), TeamOf(bot));
 }
 
-bool RandomPlayerbotProgression::Relocate(Player& bot, RandomPlayerbotQuests::BotState* journey)
+bool RandomPlayerbotProgression::Relocate(Player& bot, RandomPlayerbotQuests::BotState* journey,
+    RandomPlayerbotNearby::Target const* target)
 {
     if (!IndexesReady || SpawnsByLevel.empty())
         return false;
     // Questing bots start next to a quest giver of a fitting zone.
-    if (RandomPlayerbotQuests::RelocateToGiver(bot, journey))
+    if (RandomPlayerbotQuests::Enabled() && RandomPlayerbotQuests::RelocateToGiver(bot, journey, target))
         return true;
     uint8 team = TeamOf(bot);
     FactionTemplateEntry const* own = sFactionTemplateStore.LookupEntry(team == Alliance ? AllianceFactionTemplate : HordeFactionTemplate);
     uint32 level = bot.getLevel();
     uint32 low = MobLevelLow(level), high = std::min<uint32>(MobLevelHigh(level), uint32(SpawnsByLevel.size()) - 1);
-    for (uint32 attempt = 0; attempt < MaxRelocationAttempts; ++attempt)
+    // A tied zone has few fitting spawns among all of the level's: look longer, close to its humans first.
+    uint32 attempts = target ? MaxRelocationAttempts * 50 : MaxRelocationAttempts;
+    for (uint32 attempt = 0; attempt < attempts; ++attempt)
     {
         auto const& bucket = SpawnsByLevel[urand(low, high)];
         if (bucket.empty())
@@ -750,9 +760,18 @@ bool RandomPlayerbotProgression::Relocate(Player& bot, RandomPlayerbotQuests::Bo
         Spawn const& spawn = Spawns[bucket[urand(0, uint32(bucket.size()) - 1)]];
         if (!(spawn.Teams & team))
             continue;
+        if (target)
+        {
+            if (spawn.Map != target->Map)
+                continue;
+            float human = RandomPlayerbotNearby::NearestHuman(*target, spawn.Map, spawn.X, spawn.Y);
+            if (attempt < attempts / 2 ? !RandomPlayerbotNearbyPolicy::SpotFits(human) :
+                !RandomPlayerbotNearbyPolicy::SpotAcceptable(human))
+                continue;
+        }
         uint32 zoneId = 0, areaId = 0;
         sTerrainMgr.GetZoneAndAreaId(PhasingHandler::GetEmptyPhaseShift(), zoneId, areaId, spawn.Map, spawn.X, spawn.Y, spawn.Z);
-        if (!ZoneFits(zoneId, level, team))
+        if (!ZoneFits(zoneId, level, team) || (target && zoneId != target->Zone))
             continue;
         // Skip subzones that belong to the other faction only (their towns and outposts).
         if (AreaTableEntry const* area = sAreaTableStore.LookupEntry(areaId); area && own &&
@@ -805,7 +824,7 @@ bool RandomPlayerbotProgression::EnsureHunterPet(Player& bot)
 void RandomPlayerbotProgression::KeepHunterPet(Player& bot)
 {
     if (bot.getClass() != CLASS_HUNTER || !bot.IsAlive() || bot.IsInCombat() || bot.IsMounted() || bot.IsInFlight() ||
-        bot.IsNonMeleeSpellCast(false) || bot.IsPetNeedBeTemporaryUnsummoned())
+        bot.GetTransport() || bot.IsNonMeleeSpellCast(false) || bot.IsPetNeedBeTemporaryUnsummoned())
         return;
     // Revive Pet needs the pet out, even as a corpse; Call Pet brings it either way.
     if (Pet* pet = bot.GetPet())
@@ -829,13 +848,30 @@ bool RandomPlayerbotProgression::InPhasedStart(Player const& bot)
     return std::find(std::begin(PhasedStartMaps), std::end(PhasedStartMaps), bot.GetMapId()) != std::end(PhasedStartMaps);
 }
 
+void RandomPlayerbotProgression::BindInCapital(Player& bot)
+{
+    Capital const& capital = bot.GetTeamId() == TEAM_ALLIANCE ? Stormwind : Orgrimmar;
+    if (bot.m_homebindMapId == capital.Map && std::abs(bot.m_homebindX - capital.X) < 1.0f &&
+        std::abs(bot.m_homebindY - capital.Y) < 1.0f)
+        return;
+    bot.SetHomebind(WorldLocation(capital.Map, capital.X, capital.Y, capital.Z, capital.O),
+        bot.GetTeamId() == TEAM_ALLIANCE ? StormwindArea : OrgrimmarArea);
+}
+
+uint32_t RandomPlayerbotProgression::CapitalZone(Player const& bot)
+{
+    return bot.GetTeamId() == TEAM_ALLIANCE ? StormwindZone : OrgrimmarZone;
+}
+
+void RandomPlayerbotProgression::Resupply(Player& bot)
+{
+    Restock(bot);
+}
+
 bool RandomPlayerbotProgression::MoveToCapital(Player& bot)
 {
     Capital const& capital = bot.GetTeamId() == TEAM_ALLIANCE ? Stormwind : Orgrimmar;
-    uint32 zoneId = 0, areaId = 0;
-    sTerrainMgr.GetZoneAndAreaId(PhasingHandler::GetEmptyPhaseShift(), zoneId, areaId, capital.Map, capital.X,
-        capital.Y, capital.Z);
-    bot.SetHomebind(WorldLocation(capital.Map, capital.X, capital.Y, capital.Z, capital.O), areaId);
+    BindInCapital(bot);
     CompleteStartChain(bot);
     if (!bot.TeleportTo(capital.Map, capital.X, capital.Y, capital.Z, capital.O))
         return false;
@@ -896,5 +932,19 @@ void RandomPlayerbotProgression::CompleteStartChain(Player& bot)
         if (bot.GetQuestStatus(id) != QUEST_STATUS_NONE)
             bot.RemoveActiveQuest(id, false);
         bot.SetRewardedQuest(id);
+    }
+}
+
+uint8_t RandomPlayerbotProgression::DungeonRole(Player const& bot)
+{
+    // Half of the feral druids tank as bears; their gear stays the same agility leather.
+    if (bot.getClass() == CLASS_DRUID && TalentTab(bot) == 1 && bot.HasSpell(PlayerbotClassRotation::DruidBearForm) &&
+        PlayerbotClassRotation::FeralTank(bot.GetGUID().GetCounter()))
+        return lfg::PLAYER_ROLE_TANK;
+    switch (RoleOf(bot))
+    {
+        case Role::Tank: return lfg::PLAYER_ROLE_TANK;
+        case Role::Healer: return lfg::PLAYER_ROLE_HEALER;
+        default: return lfg::PLAYER_ROLE_DAMAGE;
     }
 }
