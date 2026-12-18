@@ -436,6 +436,30 @@ Playerbots.Random.Level.Max = 85
 
 Playerbots.Random.Quest.Enabled = 0
 
+#    Playerbots.Random.NearHumans
+#        Description: Random bots kept in every levelling zone a human player
+#                     is in (0-40), so the humans never play in an empty
+#                     world. Every 10 s the manager counts the random bots in
+#                     each such zone and sends up to 2 more until the number
+#                     is reached: free bots (no group, dungeon, fight, flight
+#                     or capital visit) within 2 levels of the target level
+#                     go first, else a lower bot is lifted to it. The target
+#                     level is the highest human level in the zone, kept
+#                     inside the zone's range. Bots of the humans' faction
+#                     are preferred. A bot already on the same continent and
+#                     within 1500 yards rides or flies in; others appear by
+#                     teleport at a quest giver (else a mob spawn) of that
+#                     zone, 100-700 yards from the nearest human, out of
+#                     sight. Sent bots stay tied to the zone: they take new
+#                     quest givers only there and come back after a capital
+#                     visit. Five minutes after the last human left the zone,
+#                     or once a bot outgrows the zone, it is free again.
+#                     Requires Playerbots.Random.Grind.Enabled and
+#                     Playerbots.Random.Level.Enabled.
+#        Default:     0 - (Disabled)
+
+Playerbots.Random.NearHumans = 0
+
 #    Playerbots.Chat.Enabled
 #        Description: Random bots chat in German with premade lines. They join
 #                     General and Trade and post a suggestion, quest or dungeon

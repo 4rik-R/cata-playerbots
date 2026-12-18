@@ -5,6 +5,8 @@
  * See AUTHORS.md and PORTING.md. Released under GNU GPL v2 or any later version.
  */
 #include "RandomPlayerbotProgression.h"
+#include "RandomPlayerbotNearby.h"
+#include "RandomPlayerbotNearbyPolicy.h"
 #include "../../Ai/Class/Rotation/PlayerbotClassRotation.h"
 #include "RandomPlayerbotLevels.h"
 #include "RandomPlayerbotQuests.h"
@@ -736,18 +738,21 @@ bool RandomPlayerbotProgression::InFittingZone(Player& bot)
     return ZoneFits(bot.GetZoneId(), bot.getLevel(), TeamOf(bot));
 }
 
-bool RandomPlayerbotProgression::Relocate(Player& bot, RandomPlayerbotQuests::BotState* journey)
+bool RandomPlayerbotProgression::Relocate(Player& bot, RandomPlayerbotQuests::BotState* journey,
+    RandomPlayerbotNearby::Target const* target)
 {
     if (!IndexesReady || SpawnsByLevel.empty())
         return false;
     // Questing bots start next to a quest giver of a fitting zone.
-    if (RandomPlayerbotQuests::RelocateToGiver(bot, journey))
+    if (RandomPlayerbotQuests::Enabled() && RandomPlayerbotQuests::RelocateToGiver(bot, journey, target))
         return true;
     uint8 team = TeamOf(bot);
     FactionTemplateEntry const* own = sFactionTemplateStore.LookupEntry(team == Alliance ? AllianceFactionTemplate : HordeFactionTemplate);
     uint32 level = bot.getLevel();
     uint32 low = MobLevelLow(level), high = std::min<uint32>(MobLevelHigh(level), uint32(SpawnsByLevel.size()) - 1);
-    for (uint32 attempt = 0; attempt < MaxRelocationAttempts; ++attempt)
+    // A tied zone has few fitting spawns among all of the level's: look longer, close to its humans first.
+    uint32 attempts = target ? MaxRelocationAttempts * 50 : MaxRelocationAttempts;
+    for (uint32 attempt = 0; attempt < attempts; ++attempt)
     {
         auto const& bucket = SpawnsByLevel[urand(low, high)];
         if (bucket.empty())
@@ -755,9 +760,18 @@ bool RandomPlayerbotProgression::Relocate(Player& bot, RandomPlayerbotQuests::Bo
         Spawn const& spawn = Spawns[bucket[urand(0, uint32(bucket.size()) - 1)]];
         if (!(spawn.Teams & team))
             continue;
+        if (target)
+        {
+            if (spawn.Map != target->Map)
+                continue;
+            float human = RandomPlayerbotNearby::NearestHuman(*target, spawn.Map, spawn.X, spawn.Y);
+            if (attempt < attempts / 2 ? !RandomPlayerbotNearbyPolicy::SpotFits(human) :
+                !RandomPlayerbotNearbyPolicy::SpotAcceptable(human))
+                continue;
+        }
         uint32 zoneId = 0, areaId = 0;
         sTerrainMgr.GetZoneAndAreaId(PhasingHandler::GetEmptyPhaseShift(), zoneId, areaId, spawn.Map, spawn.X, spawn.Y, spawn.Z);
-        if (!ZoneFits(zoneId, level, team))
+        if (!ZoneFits(zoneId, level, team) || (target && zoneId != target->Zone))
             continue;
         // Skip subzones that belong to the other faction only (their towns and outposts).
         if (AreaTableEntry const* area = sAreaTableStore.LookupEntry(areaId); area && own &&
