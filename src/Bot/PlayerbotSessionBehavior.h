@@ -6,6 +6,7 @@
 #define PLAYERBOT_SESSION_BEHAVIOR_H
 #include "PlayerbotSessionHooks.h"
 #include "ObjectGuid.h"
+#include "Position.h"
 #include "PlayerbotAI.h"
 #include "PlayerbotReadyCheck.h"
 #include "../Ai/Base/PlayerbotMount.h"
@@ -20,8 +21,12 @@
 #include "StateEngines.h"
 #include "../Ai/Base/PlayerbotCombatMovement.h"
 #include "Cmd/PlayerbotStrategyControl.h"
+#include "Random/RandomPlayerbotQuests.h"
+#include "Random/RandomPlayerbotDungeon.h"
 #include <atomic>
 #include <memory>
+
+class Group;
 class PlayerbotSessionBehavior final : public PlayerbotSessionHooks
 {
 public:
@@ -55,9 +60,16 @@ private:
     void UpdateServerOriginMovement(uint32 diff);
     void CompleteNearTeleport();
     void UpdateServerOriginParty();
+    void AdoptDungeonGroupHuman(Group& group);
     void UpdateServerOriginResurrection();
     void UpdateServerOriginInstanceJoin();
     void UpdateServerOriginCombat(uint32 diff);
+    // Random-population bots without a human controller act as their own controller.
+    bool IsSoloGrinder(Player const& bot) const;
+    void UpdateSoloController();
+    void UpdateSoloGrind(uint32 diff);
+    // World thread: levels, gear and placement of random bots (M3a).
+    void UpdateRandomProgression();
     bool UpdateSupportReach(PlayerbotPartySupport::ReachKind start = PlayerbotPartySupport::ReachKind::None);
     void TickEngine(bool inCombat = false);
     void SelectEngineState();
@@ -129,6 +141,28 @@ private:
     uint32 _serverOriginActionCheckTimer = 0;
     uint32 _serverOriginAssistCheckTimer = 0;
     uint32 _serverOriginBuffCheckTimer = 0;
+    // Map-owned solo grinding state (random population only).
+    std::atomic<bool> _soloActive { false }; // read by the world-thread loot pump
+    bool _soloRecovering = false;
+    bool _soloHomeSet = false;
+    Position _soloHome;
+    uint32 _soloHomeMap = 0;
+    uint32 _soloSearchTimer = 0;
+    uint32 _soloWanderTimer = 0;
+    uint32 _soloDeadMs = 0;
+    uint32 _soloPullStartedMs = 0;
+    std::atomic<bool> _soloHomeReset { false }; // world sets after a relocation, map consumes
+    // World-owned random progression state.
+    bool _progressChecked = false;
+    uint32 _progressLevel = 0;
+    uint32 _progressCheckMs = 0;
+    uint32 _progressRelocateMs = 0;
+    bool _progressFarTeleport = false;
+    // Map-owned questing state (WantsRelocation is consumed by the world thread).
+    RandomPlayerbotDungeon::State _dungeon; // map-owned dungeon play of random bots
+    bool _hunterPetChecked = false;
+    uint32 _hunterPetKeptMs = 0;
+    RandomPlayerbotQuests::BotState _questState;
 
 };
 #endif

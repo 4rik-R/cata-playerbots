@@ -9,6 +9,10 @@
 #include "PlayerbotAddonProtocol.h"
 #include "RandomPlayerbotFactory.h"
 #include "RandomPlayerbotMgr.h"
+#include "RandomPlayerbotChat.h"
+#include "RandomPlayerbotNearby.h"
+#include "RandomPlayerbotProgression.h"
+#include "RandomPlayerbotQuests.h"
 #include "Config.h"
 #include "Log.h"
 #include "World.h"
@@ -16,6 +20,8 @@
 #include <atomic>
 namespace { std::atomic<bool> ActionHistoryEnabled { false }; }
 namespace { std::atomic<bool> RepairEnabled { false }; }
+namespace { std::atomic<bool> RandomGrindEnabled { false }; }
+bool PlayerbotModuleRandomGrindEnabled() { return RandomGrindEnabled.load(std::memory_order_relaxed); }
 bool PlayerbotModuleRepairEnabled() { return RepairEnabled.load(std::memory_order_relaxed); }
 bool PlayerbotModuleActionHistoryEnabled() { return ActionHistoryEnabled.load(std::memory_order_relaxed); }
 namespace { std::atomic<bool> RestEnabled { false }; }
@@ -157,7 +163,26 @@ void LoadPlayerbotModuleSettings(World& world, bool moduleConfigsValid)
     randomSettings.LoginPerInterval = uint32(std::max(0, sConfigMgr->GetIntDefault("Playerbots.Random.LoginPerInterval", 10)));
     randomSettings.IntervalMs = uint32(std::max(0, sConfigMgr->GetIntDefault("Playerbots.Random.IntervalSeconds", 20))) * 1000;
     randomSettings.AllianceRatio = uint32(std::max(0, sConfigMgr->GetIntDefault("Playerbots.Random.AllianceRatio", 50)));
+    randomSettings.ClassMask = ParseRandomPlayerbotClasses(sConfigMgr->GetStringDefault("Playerbots.Random.Classes", ""));
     RandomPlayerbotMgr::Configure(randomSettings);
+    RandomGrindEnabled.store(randomSettings.Enabled && sConfigMgr->GetBoolDefault("Playerbots.Random.Grind.Enabled", false),
+        std::memory_order_relaxed);
+    RandomPlayerbotProgression::Settings progression;
+    progression.Enabled = randomSettings.Enabled && sConfigMgr->GetBoolDefault("Playerbots.Random.Level.Enabled", false);
+    progression.MinLevel = uint32(std::max(1, sConfigMgr->GetIntDefault("Playerbots.Random.Level.Min", 1)));
+    progression.MaxLevel = uint32(std::max(1, sConfigMgr->GetIntDefault("Playerbots.Random.Level.Max", 85)));
+    RandomPlayerbotProgression::Configure(progression);
+    // Questing runs inside the grind loop and places bots by level.
+    RandomPlayerbotQuests::Configure(RandomGrindEnabled.load(std::memory_order_relaxed) && progression.Enabled &&
+        sConfigMgr->GetBoolDefault("Playerbots.Random.Quest.Enabled", false));
+    // Bots kept in each zone a human plays in; needs questing or grinding to place them.
+    RandomPlayerbotNearby::Configure(progression.Enabled && RandomGrindEnabled.load(std::memory_order_relaxed) ?
+        uint32(std::max(0, sConfigMgr->GetIntDefault("Playerbots.Random.NearHumans", 0))) : 0);
+    RandomPlayerbotChat::Settings chat;
+    chat.Enabled = randomSettings.Enabled && sConfigMgr->GetBoolDefault("Playerbots.Chat.Enabled", false);
+    chat.ChatterMinMs = uint32(std::max(10, sConfigMgr->GetIntDefault("Playerbots.Chat.ChatterMinSeconds", 120))) * 1000;
+    chat.ChatterMaxMs = uint32(std::max(10, sConfigMgr->GetIntDefault("Playerbots.Chat.ChatterMaxSeconds", 240))) * 1000;
+    RandomPlayerbotChat::Configure(chat);
     SetPlayerbotAddonBridgeEnabled(moduleConfigsValid && sConfigMgr->GetBoolDefault("Playerbots.MultiBot.Enabled", false));
     world.setBoolConfig(CONFIG_PLAYERBOTS_DEV_ENABLED, moduleConfigsValid && sConfigMgr->GetBoolDefault("Playerbots.Dev.Enabled", false));
     world.setBoolConfig(CONFIG_PLAYERBOTS_DEV_GREETING_ENABLED, sConfigMgr->GetBoolDefault("Playerbots.Dev.GreetingOnJoin", true));
